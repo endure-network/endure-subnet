@@ -33,9 +33,8 @@
 
 ## Design-spec index
 
-The index contains the current Alpha Risk contract and the one deliberately
-dormant Forge reference. Retired MVP and KRE designs are not public operator
-guidance and are not shipped here.
+The index contains the current Alpha Risk contract and dormant designs. Retired
+MVP and KRE designs are not public operator guidance and are not shipped here.
 
 | Status | Specification |
 | --- | --- |
@@ -44,6 +43,7 @@ guidance and are not shipped here.
 | dormant | [Forge lending V1](specs/2026-06-19-forge-lending-v1-stage1-scope.md) |
 | current | [Alpha Risk 24x7 rounds](specs/2026-07-18-alpha-risk-24x7-rounds.md) |
 | current | [Durable weight-emission confirmation](specs/2026-08-09-weight-emission-confirmation.md) |
+| dormant | [Treasury routing for scored votes](specs/2026-11-30-treasury-emission-routing.md) |
 
 ## Governance
 

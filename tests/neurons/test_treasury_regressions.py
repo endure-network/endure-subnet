@@ -1,0 +1,267 @@
+from dataclasses import replace
+from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import bittensor as bt
+import pytest
+
+from endure.base.rate_gate import AdaptiveRpcGate
+from endure.scoring.weight_processing import chain_weight_vector
+from endure.scoring.weights import normalize_weights
+from endure.storage.repository import Storage
+from tests.neurons.test_emission_health import _client
+from tests.neurons.test_owner_vote_emission import (
+    EARNED,
+    OWNER_VOTE_176,
+    record_resolved_scores,
+)
+from tests.neurons.test_treasury_emission import (
+    TreasuryReplayChain,
+    _start,
+)
+from tests.neurons.test_treasury_emission import (
+    enabled as enabled,
+)
+
+
+def test_positive_blended_prediction_disqualifies_even_at_zero_pooled_weight(
+    storage: Storage,
+    mock_validator_config: bt.Config,
+    enabled: None,
+) -> None:
+    chain = TreasuryReplayChain(storage)
+    voter_one, voter_two, recipient = (chain.hotkeys[i] for i in (1, 2, 5))
+    blended = {voter_one: Decimal(1), voter_two: Decimal(1), recipient: Decimal("0.01")}
+    pool = (voter_one, voter_two, recipient)
+    pooled = normalize_weights(blended, pools=(pool,))
+    validator = _start(chain, mock_validator_config)
+    validator._vertical_runtime = SimpleNamespace(
+        round_program=SimpleNamespace(
+            weights=lambda: pooled, blended_scores=lambda: blended
+        ),
+        pools=lambda: (pool,),
+    )
+    chain.finalize(chain.update_text(200, 9800))
+
+    validator.set_weights()
+
+    assert validator.scores[5] == Decimal(0)
+    assert chain.chain_weights == ((1, 65535), (2, 65535))
+    assert validator._emission_allocation["config_status"] == "recipient_ineligible"
+
+
+@pytest.mark.parametrize(
+    "problem",
+    ["permit", "custody_missing", "permits_missing", "owner_changed", "payer_migrated"],
+)
+def test_recipient_ineligibility_is_distinct_from_unknown_chain_facts(
+    storage: Storage,
+    mock_validator_config: bt.Config,
+    enabled: None,
+    problem: str,
+) -> None:
+    chain = TreasuryReplayChain(storage)
+    record_resolved_scores(storage, chain)
+    validator = _start(chain, mock_validator_config)
+    if problem == "permit":
+        chain.permits[5] = True
+    proposal = chain.update_text(200, 8000)
+    if problem == "payer_migrated":
+        chain.owner_coldkey = chain.coldkeys[176] = "successor-coldkey"
+    chain.finalize(proposal)
+    assert chain.finalized_info is not None
+    if problem == "custody_missing":
+        chain.finalized_info.coldkeys[5] = ""
+    elif problem == "permits_missing":
+        chain.finalized_info.validator_permit = None
+    elif problem == "owner_changed":
+        chain.owner_coldkey = chain.coldkeys[176] = "head-owner-coldkey"
+
+    validator.set_weights()
+
+    if problem in ("custody_missing", "permits_missing"):
+        assert not chain.submissions
+        assert validator._emission_blocked_reason == "treasury_snapshot_inconsistent"
+    else:
+        assert chain.submissions == [EARNED]
+        assert validator._emission_allocation["config_status"] == (
+            "recipient_ineligible" if problem == "permit" else "owner_changed"
+        )
+
+
+def test_voter_only_score_does_not_read_treasury_configuration(
+    storage: Storage,
+    mock_validator_config: bt.Config,
+    enabled: None,
+) -> None:
+    chain = TreasuryReplayChain(storage)
+    chain.hotkeys[0], chain.hotkeys[1] = chain.hotkeys[1], chain.hotkeys[0]
+    record_resolved_scores(storage, chain)
+    chain.hotkeys[0], chain.hotkeys[1] = chain.hotkeys[1], chain.hotkeys[0]
+    chain.coldkeys[2] = chain.owner_coldkey
+    validator = _start(chain, mock_validator_config)
+    chain.finalize(chain.update_text(0, 10_000))
+    chain.read_error = True
+
+    validator.set_weights()
+
+    assert chain.submissions == [((0,), (65535,), EARNED[2])]
+    assert not chain.reads
+    assert validator._emission_allocation["config_status"] == "no_eligible_scores"
+
+
+def test_finality_advancing_past_planning_head_replans_on_same_attempt(
+    storage: Storage,
+    mock_validator_config: bt.Config,
+    enabled: None,
+) -> None:
+    chain = TreasuryReplayChain(storage)
+    record_resolved_scores(storage, chain)
+    validator = _start(chain, mock_validator_config)
+    old_head = chain.block
+
+    def advance() -> None:
+        chain.block += 2
+        chain.finalize(chain.update_text(200, 8000))
+
+    chain.before_finality = advance
+
+    validator.set_weights()
+
+    assert chain.chain_weights == ((1, 1456), (2, 182), (5, 65535), (176, 14745))
+    assert validator._emission_allocation["finalized_config_block"] == old_head + 2
+
+
+def test_encoded_zero_earned_bucket_falls_back_and_reports_requested_split(
+    storage: Storage,
+    mock_validator_config: bt.Config,
+    enabled: None,
+) -> None:
+    chain = TreasuryReplayChain(storage)
+    validator = _start(chain, mock_validator_config)
+    miners = {chain.hotkeys[uid]: Decimal(1) for uid in range(10, 30)}
+    validator._vertical_runtime = SimpleNamespace(
+        round_program=SimpleNamespace(
+            weights=lambda: normalize_weights(miners), blended_scores=lambda: miners
+        ),
+        pools=tuple,
+    )
+    chain.finalize(chain.update_text(1, 9800))
+
+    validator.set_weights()
+
+    assert chain.chain_weights == tuple((uid, 65535) for uid in range(10, 30))
+    report = validator._emission_allocation
+    assert (
+        report is not None
+        and report["source"] == "legacy"
+        and report["config_status"] == "unencodable"
+    )
+    assert (report["requested_earned_bps"], report["requested_treasury_bps"]) == (
+        1,
+        9800,
+    )
+    assert (report["earned_bps"], report["encoded_treasury_u16"]) == (10_000, 0)
+
+
+def test_owner_vote_without_scores_withholds_entire_pool(
+    storage: Storage,
+    mock_validator_config: bt.Config,
+    enabled: None,
+) -> None:
+    chain = TreasuryReplayChain(storage)
+    record_resolved_scores(storage, chain)
+    chain.coldkeys[1] = chain.coldkeys[2] = chain.owner_coldkey
+    validator = _start(chain, mock_validator_config)
+    chain.finalize(chain.update_text(0, 10_000))
+
+    validator.set_weights()
+
+    assert chain.submissions == [OWNER_VOTE_176]
+    assert not chain.reads
+
+
+@pytest.mark.parametrize("earned_units", [0, 20_000])
+def test_anomalous_prepared_encoding_never_broadcasts(
+    storage: Storage,
+    mock_validator_config: bt.Config,
+    enabled: None,
+    monkeypatch: pytest.MonkeyPatch,
+    earned_units: int,
+) -> None:
+    chain = TreasuryReplayChain(storage)
+    record_resolved_scores(storage, chain)
+    validator = _start(chain, mock_validator_config)
+    chain.finalize(chain.update_text(200, 9800))
+
+    def alter(*args, **kwargs):
+        vector = chain_weight_vector(*args, **kwargs)
+        return replace(
+            vector,
+            uint_uids=(1, 5) if earned_units else (5,),
+            uint_weights=(earned_units, 65535) if earned_units else (65535,),
+        )
+
+    monkeypatch.setattr("endure.base.validator.chain_weight_vector", alter)
+
+    validator.set_weights()
+
+    assert chain.submissions == []
+    assert validator._emission_blocked_reason == "owner_vote_vector_invalid"
+    assert validator._emission_allocation is None
+
+
+def test_health_clears_allocation_after_refusal_and_when_disabled(
+    storage: Storage,
+    mock_validator_config: bt.Config,
+    enabled: None,
+) -> None:
+    chain = TreasuryReplayChain(storage)
+    record_resolved_scores(storage, chain)
+    validator = _start(chain, mock_validator_config)
+    validator.rpc_gate = AdaptiveRpcGate()
+    validator._service = MagicMock(
+        consecutive_universe_failures=0,
+        last_universe_error=None,
+        consecutive_resolution_failures=0,
+        last_resolution_error=None,
+        consecutive_empty_scored_rounds=0,
+        last_empty_scored_round=None,
+    )
+    validator._started_monotonic = 0.0
+    validator._process_started_at = "2026-09-24T00:00:00Z"
+    validator._tick_failures = 0
+    validator._last_tick_ok = validator._last_tick_error = None
+    validator._last_set_weights_ok = None
+    validator.metagraph.validator_permit = chain.permits
+    validator._mark_tick_progress()
+    with _client(validator) as client:
+        chain.finalize(chain.update_text(200, 8000))
+        validator.set_weights()
+        report = client.get("/health").json()["runtime"]["emission_allocation"]
+        assert (report["earned_bps"], report["burn_bps"], report["treasury_bps"]) == (
+            200,
+            1800,
+            8000,
+        )
+        assert report["encoded_treasury_u16"] == 65535
+        chain.confirm_and_pace()
+        chain.finalize(chain.update_text(200, 8000))
+        chain.before_prepare = lambda: chain.coldkeys.__setitem__(5, "new-coldkey")
+        validator.set_weights()
+        runtime = client.get("/health").json()["runtime"]
+        assert runtime["emission_blocked_reason"] == "chain_snapshot_inconsistent"
+        assert "emission_allocation" not in runtime
+        chain.before_prepare = None
+        chain.coldkeys[5] = chain.finalized_info.coldkeys[5]
+        chain.finalize(chain.update_text(200, 8000))
+        validator.set_weights()
+        assert (
+            client.get("/health").json()["runtime"]["emission_allocation"]["source"]
+            == "channel"
+        )
+        validator.config.neuron.disable_set_weights = True
+        runtime = client.get("/health").json()["runtime"]
+        assert runtime["emission_mode"] == "disabled"
+        assert "emission_allocation" not in runtime
