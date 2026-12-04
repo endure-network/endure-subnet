@@ -31,6 +31,12 @@ from endure.protocol.consensus_policy import (
     serves_alpha_risk,
 )
 from endure.protocol.version_contract import WATCHED_PATHS
+from endure.runtime.treasury_config import read_treasury_record
+from endure.runtime.treasury_emission import (
+    allocate_treasury_vote,
+    recheck_treasury_vote,
+)
+from endure.runtime.treasury_release import treasury_deployment_enabled
 from endure.scoring.assessment_orchestrator import chain_tie_seed
 from endure.scoring.eligibility import DeregistrationTracker, scoring_set
 from endure.scoring.emission_policy import (
@@ -78,6 +84,10 @@ _POLICY: tuple[Callable[..., object] | type, ...] = (
     select_emission_mode,
     plan_emission,
     recheck_owner_vote,
+    read_treasury_record,
+    allocate_treasury_vote,
+    recheck_treasury_vote,
+    treasury_deployment_enabled,
     emission_candidate,
     chain_weight_vector,
     canonical_snapshot_blocks,

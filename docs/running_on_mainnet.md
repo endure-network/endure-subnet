@@ -213,6 +213,28 @@ operators:
 - **`/miners`** reports the newest pooled `weight_share` and `pool_size`, taken
   before owner withholding and the burn. The burn applies to the pooled vector.
 
+### Treasury routing candidate
+
+**Not enabled on mainnet.** The key `2046` candidate targets the
+[testnet rehearsal](running_on_testnet.md#treasury-routing-rehearsal) only.
+Mainnet requires a separate release decision after qualification and soak.
+Keep the legacy burn commitment intact for older validators and fallback.
+
+Use a dedicated registered hotkey, not a prediction miner or validator. It
+does not submit forecasts and has no score provenance. Confirm the
+registration cost, immunity window, pruning exposure, and custody before
+disclosing the recipient and proposed split. Keep the treasury custody
+coldkey separate from the hotkey and from the subnet owner coldkey. Document
+who can authorize unstaking, withdrawals, and changes to auto-staking. If the
+UID is pruned or either recipient key changes, revoke, verify legacy voting,
+and qualify the new registration and custody before publishing a replacement.
+
+To roll back after an approved activation, finalize a channel revoke and watch
+for legacy votes after pending reveals and active rows roll over. A legacy
+burn-rate edit alone does not override an active channel record. If the desired
+rollback is full burn, verify the legacy burn setting as well as revocation.
+Rollback cannot reverse finalized payouts.
+
 ### Owner burn rate
 
 Key `2043` lets the owner keep part of every earned vote. At each scored

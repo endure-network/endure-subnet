@@ -94,6 +94,25 @@ from endure.protocol.version_contract import CURRENT_VERSION_KEY
 from endure.protocol.vertical import AssessmentRoundProgram, VerticalRuntime
 from endure.runtime.identity import runtime_identity
 from endure.runtime.resolve import resolve_runtime_provider
+from endure.runtime.treasury_config import (
+    TREASURY_METAGRAPH_INDICES,
+    TreasurySnapshotError,
+    read_treasury_record,
+)
+from endure.runtime.treasury_emission import (
+    TreasuryAllocationReport,
+    TreasuryBlockReason,
+    TreasuryEmissionBlocked,
+    TreasuryEmissionPlan,
+    TreasuryOwnerState,
+    TreasuryVoteInputs,
+    allocate_treasury_vote,
+    recheck_treasury_vote,
+)
+from endure.runtime.treasury_release import (
+    TreasuryDeployment,
+    treasury_deployment_enabled,
+)
 from endure.scoring.assessment_orchestrator import (
     ResolutionBudget,
     TieSeedReads,
@@ -110,7 +129,6 @@ from endure.scoring.emission_policy import (
     EmissionBlockReason,
     EmissionPlan,
     OwnerCommitment,
-    OwnerState,
     OwnerVoteRecipient,
     plan_emission,
     recheck_owner_state,
@@ -141,6 +159,7 @@ from endure.utils.config import (
     apply_consensus_settings,
     chain_class,
     devnet_owner_vote_enabled,
+    devnet_treasury_enabled,
     owner_vote_network,
     require_compression_runtime_allowed,
     require_devnet_owner_vote_allowed,
@@ -200,7 +219,12 @@ def _read_owner_fact[T](read: Callable[[], T], *, what: str) -> T:
     while True:
         try:
             return read()
-        except (RateLimited, ChainRpcStalled, ChainRpcRestartRequired):
+        except (
+            RateLimited,
+            ChainRpcStalled,
+            ChainRpcRestartRequired,
+            TreasurySnapshotError,
+        ):
             raise
         except Exception as error:  # noqa: BLE001 — RPC error types vary by backend
             if attempt >= _OWNER_READ_ATTEMPTS:
@@ -364,10 +388,14 @@ class Validator(BaseValidatorNeuron):
         self._load_startup_fence()
         self._weight_emission_startup_fence_block: int | None = None
         self._owner_vote_recipient: OwnerVoteRecipient | None = None
-        self._emission_block: EmissionBlockReason | None = None
+        self._treasury_plan: TreasuryEmissionPlan | None = None
+        self._emission_allocation: TreasuryAllocationReport | None = None
+        self._emission_block: EmissionBlockReason | TreasuryBlockReason | None = None
         self._emission_block_since_block: int | None = None
         self._emission_block_seen_block: int | None = None
-        self._emission_block_underlying: EmissionBlockReason | None = None
+        self._emission_block_underlying: (
+            EmissionBlockReason | TreasuryBlockReason | None
+        ) = None
         self._emission_mode = (
             "disabled" if self.config.neuron.disable_set_weights else "abstain"
         )
@@ -609,7 +637,7 @@ class Validator(BaseValidatorNeuron):
             or self._emission_block_degraded()
         )
         long_op_started = getattr(self, "_long_op_started_monotonic", None)
-        return {
+        health: RuntimeHealth = {
             "process_started_at": self._process_started_at,
             "process_uptime_seconds": int(time.monotonic() - self._started_monotonic),
             "validator_loop_alive": self._validator_loop_alive(),
@@ -701,6 +729,10 @@ class Validator(BaseValidatorNeuron):
                 "abandoned_generations": gate.abandoned_generations,
             },
         }
+        allocation = getattr(self, "_emission_allocation", None)
+        if allocation is not None:
+            health["emission_allocation"] = allocation
+        return health
 
     def _validator_loop_alive(self) -> bool:
         thread = getattr(self, "thread", None)
@@ -968,6 +1000,8 @@ class Validator(BaseValidatorNeuron):
                 backlog: list[str] = getattr(self, "_emission_log_backlog", [])
                 backlog.append(f"weight emission mode={mode} reason={reason}")
                 self._emission_log_backlog = backlog
+            if mode != getattr(self, "_emission_mode", None):
+                self._emission_allocation = None
             self._emission_mode = mode
             self._emission_reason = reason
 
@@ -983,6 +1017,7 @@ class Validator(BaseValidatorNeuron):
             if mode in ("disabled", "abstain"):
                 # No vote is planned, so no burn rate applies.
                 self._emission_burn_bps = None
+                self._emission_allocation = None
             self._set_emission_observation(mode, reason)
 
     def _emission_block_degraded(self) -> bool:
@@ -1169,20 +1204,23 @@ class Validator(BaseValidatorNeuron):
         with self._emission_state():
             self._emission_blocked_reason = None
         self._owner_vote_recipient = plan.recipient
+        self._treasury_plan = plan if isinstance(plan, TreasuryEmissionPlan) else None
         try:
             self._emit_weight_candidate(plan.weights, groups=plan.groups)
-        except EmissionBlocked as blocked:
+        except (EmissionBlocked, TreasuryEmissionBlocked) as blocked:
             # The prepared-vector recheck refused before sending; the emitter
             # already counted the failed attempt. Returning lets sync() advance
             # the attempt block, so the retry waits for the next epoch.
             bt.logging.warning(f"weight emission refused: {blocked.reason}: {blocked}")
             with self._emission_state():
+                self._emission_allocation = None
                 self._emission_blocked_reason = blocked.reason
                 self._set_emission_observation(
                     self._observed_emission_mode(), blocked.reason
                 )
         finally:
             self._owner_vote_recipient = None
+            self._treasury_plan = None
 
     def _refresh_scores_from_durable_state(self) -> bool:
         try:
@@ -1217,7 +1255,9 @@ class Validator(BaseValidatorNeuron):
             block = _cached_block_number(vars(self.metagraph).get("block"))
         return block
 
-    def _block_emission(self, blocked: EmissionBlocked, block: int | None) -> None:
+    def _block_emission(
+        self, blocked: EmissionBlocked | TreasuryEmissionBlocked, block: int | None
+    ) -> None:
         bt.logging.warning(f"weight emission abstains: {blocked.reason}: {blocked}")
         with self._emission_state():
             # One clock per continuous blocked streak, whatever the reason: a
@@ -1297,6 +1337,8 @@ class Validator(BaseValidatorNeuron):
         self,
         mode: Literal["scored", "owner_vote"],
         network: OwnerVoteNetwork | None,
+        *,
+        finalized_head: tuple[int, str] | None = None,
     ) -> EmissionPlan | None:
         """Plan identity, permit, strict rate limit and recipient in one snapshot."""
         netuid = int(self.config.netuid)
@@ -1340,6 +1382,10 @@ class Validator(BaseValidatorNeuron):
             )
 
         try:
+            if finalized_head is not None and finalized_head[0] > block:
+                raise TreasurySnapshotError(
+                    "finalized height remains ahead of the refreshed planning head"
+                )
             plan_result = plan(None)
             # A due scored vote reads the owner's burn rate at the snapshot
             # block only after owner, permit and rate limit allow the attempt.
@@ -1349,7 +1395,59 @@ class Validator(BaseValidatorNeuron):
                         netuid, plan_result.commitment_owner, block
                     )
                 )
-        except EmissionBlocked as blocked:
+            if (
+                network == "testnet"
+                and snapshot is not None
+                and plan_result.due
+                and treasury_deployment_enabled(
+                    TreasuryDeployment(
+                        chain=chain_class(self.config),
+                        genesis=chain_identity,
+                        netuid=netuid,
+                        owner_vote_network=network,
+                        serving_stage=str(self.config.endure.serving_stage),
+                        local_rehearsal=devnet_treasury_enabled(self.config),
+                    )
+                )
+            ):
+                vote = TreasuryVoteInputs(
+                    snapshot,
+                    self.metagraph.hotkeys,
+                    self.scores,
+                    int(self.uid),
+                    frozenset(
+                        hotkey
+                        for hotkey, score in self._blended_snapshot.items()
+                        if score > 0
+                    ),
+                )
+                record = None
+                owner = plan_result.recipient
+                if (
+                    owner is not None
+                    and mode == "scored"
+                    and any(score > 0 for score in vote.eligible_scores(owner))
+                ):
+                    finalized_head = finalized_head or self._read_treasury_fact(
+                        self.gated_subtensor.finalized_head
+                    )
+                    if finalized_head[0] > block:
+                        return self._plan_emission(
+                            mode, network, finalized_head=finalized_head
+                        )
+                    record = self._read_treasury_fact(
+                        lambda: read_treasury_record(
+                            self.subtensor, netuid, finalized_head
+                        )
+                    )
+                plan_result = allocate_treasury_vote(plan_result, vote, record)
+        except TreasurySnapshotError as error:
+            self._block_emission(
+                TreasuryEmissionBlocked("treasury_snapshot_inconsistent", str(error)),
+                block,
+            )
+            return None
+        except (EmissionBlocked, TreasuryEmissionBlocked) as blocked:
             self._block_emission(blocked, block)
             return None
         with self._emission_state():
@@ -1367,6 +1465,22 @@ class Validator(BaseValidatorNeuron):
             )
             return None
         return plan_result
+
+    def _read_treasury_fact[T](self, read: Callable[[], T]) -> T:
+        try:
+            return _read_owner_fact(read, what="finalized treasury configuration")
+        except (
+            RateLimited,
+            ChainRpcStalled,
+            ChainRpcRestartRequired,
+            TreasurySnapshotError,
+        ):
+            raise
+        except Exception as error:  # noqa: BLE001 — SDK transport errors have several types
+            raise TreasuryEmissionBlocked(
+                "treasury_config_unavailable",
+                f"treasury configuration unreadable: {safe_error(error)}",
+            ) from error
 
     def _read_owner_commitment(
         self, netuid: int, hotkey: str, block: int
@@ -1392,7 +1506,7 @@ class Validator(BaseValidatorNeuron):
             ) from error
         return OwnerCommitment(hotkey=hotkey, block=block, record=record)
 
-    def _owner_state_at(self, block: int | None) -> OwnerState | None:
+    def _owner_state_at(self, block: int | None) -> TreasuryOwnerState | None:
         """Re-read the subnet owner facts at the submission block.
 
         The recheck needs the chain as of this block, so a cached snapshot
@@ -1400,11 +1514,17 @@ class Validator(BaseValidatorNeuron):
         """
         if block is None:
             return None
+        treasury_plan = getattr(self, "_treasury_plan", None)
+        check_permit = treasury_plan is not None and treasury_plan.route is not None
         try:
             info = _read_owner_fact(
                 lambda: self.subtensor.get_metagraph_info(
                     netuid=int(self.config.netuid),
-                    selected_indices=list(OWNER_STATE_METAGRAPH_INDICES),
+                    selected_indices=list(
+                        TREASURY_METAGRAPH_INDICES
+                        if check_permit
+                        else OWNER_STATE_METAGRAPH_INDICES
+                    ),
                     block=block,
                 ),
                 what="owner state",
@@ -1416,12 +1536,13 @@ class Validator(BaseValidatorNeuron):
             return None
         if info is None:
             return None
-        return OwnerState(
+        return TreasuryOwnerState(
             block=info.block,
             owner_hotkey=info.owner_hotkey,
             owner_coldkey=info.owner_coldkey,
             hotkeys=info.hotkeys,
             coldkeys=info.coldkeys,
+            validator_permit=info.validator_permit if check_permit else (),
         )
 
     def _emission_blended_snapshot(self) -> dict[str, Decimal]:
@@ -1451,13 +1572,15 @@ class Validator(BaseValidatorNeuron):
             else self._emission_blended_snapshot()
         )
         owner_uid = None if recipient is None else recipient.uid
+        plan = getattr(self, "_treasury_plan", None)
+        treasury_uid = None if plan is None or plan.route is None else plan.route.uid
         u16_by_uid = dict(zip(attempt.uint_uids, attempt.uint_weights, strict=True))
         rows: list[WeightEmissionRow] = []
         for uid, processed in zip(
             attempt.processed_uids, attempt.processed_weights, strict=True
         ):
             hotkey = attempt.hotkeys[uid] if uid < len(attempt.hotkeys) else ""
-            score = None if uid == owner_uid else blended.get(hotkey)
+            score = None if uid in (owner_uid, treasury_uid) else blended.get(hotkey)
             precap = (
                 attempt.raw_weights[uid]
                 if score is not None and uid < len(attempt.raw_weights)
@@ -1478,6 +1601,7 @@ class Validator(BaseValidatorNeuron):
         return rows
 
     def _on_weights_prepared(self, attempt: WeightEmissionAttempt) -> int | None:
+        allocation: TreasuryAllocationReport | None = None
         recipient: OwnerVoteRecipient | None = getattr(
             self, "_owner_vote_recipient", None
         )
@@ -1496,17 +1620,34 @@ class Validator(BaseValidatorNeuron):
                     min_allowed_weights=attempt.min_allowed_weights,
                     max_weight_limit=attempt.max_weight_limit,
                 )
+                owner_state = self._owner_state_at(attempt.submission_block)
                 recheck_owner_state(
                     recipient,
-                    self._owner_state_at(attempt.submission_block),
+                    owner_state,
                     block=attempt.submission_block,
                     prepared_hotkeys=attempt.hotkeys,
                     uint_uids=attempt.uint_uids,
                 )
+                plan = getattr(self, "_treasury_plan", None)
+                if plan is not None:
+                    allocation = recheck_treasury_vote(
+                        plan,
+                        owner_state,
+                        tuple(
+                            zip(attempt.uint_uids, attempt.uint_weights, strict=True)
+                        ),
+                    )
+            except TreasurySnapshotError as error:
+                self._record_refused_weight_attempt(attempt)
+                raise TreasuryEmissionBlocked(
+                    "treasury_snapshot_inconsistent", str(error)
+                ) from error
             except EmissionBlocked:
                 self._record_refused_weight_attempt(attempt)
                 raise
-        self._set_emission_observation(self._observed_emission_mode(), "prepared")
+        with self._emission_state():
+            self._set_emission_observation(self._observed_emission_mode(), "prepared")
+            self._emission_allocation = allocation
         storage = getattr(self, "_storage", None)
         if storage is None:
             return None
@@ -1587,6 +1728,7 @@ class Validator(BaseValidatorNeuron):
             self._defer_emission("confirmation_pending")
         else:
             with self._emission_state():
+                self._emission_allocation = None
                 reason = (
                     getattr(self, "_emission_blocked_reason", None)
                     or "submission_failed"

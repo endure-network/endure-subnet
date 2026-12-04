@@ -97,6 +97,74 @@ only public validator HTTP endpoint. Miner transport still discovers validator
 axons from the netuid-504 metagraph; the HTTPS endpoint is for consumers and
 operator checks, not commit/reveal delivery.
 
+## Treasury routing rehearsal
+
+Use the [treasury candidate on key `2046`](specs/2026-11-30-treasury-emission-routing.md#activation-and-rollback-gate).
+After release approval, promote the qualified revision through the normal
+[`develop` to `staging` flow](running_on_staging.md). Use only test accounts.
+Do not manually deploy the worktree or promote this testnet candidate to
+mainnet.
+
+For an isolated local rehearsal, use a runtime with `ChannelCommitmentOf`,
+`ChannelReservePayerOf`, and `Commitments.set_commitment_to`. Add
+`--endure.devnet_owner_vote --endure.devnet_treasury_routing` to the candidate
+validator on the local endpoint only. The older pinned CI image does not
+exercise treasury dispatch. Use real chain commit/reveal where available;
+mark direct weights separately and repeat with commit/reveal on testnet.
+
+Before publishing, register a dedicated treasury hotkey owned by a test
+2-of-3 multisig, not by the subnet owner and not used for forecasts, validation,
+or delegation. Verify the registration and stake tuple on the target subnet,
+and check that collateral locks and auto-staking won't obscure the credit.
+Use the [unsigned owner tool](specs/2026-11-30-treasury-emission-routing.md#operator-preview)
+to read back the owner and channel and prepare each update or revoke. The
+authorized test owner signs separately after checking the chain, call, and fee.
+
+1. **Legacy baseline:** start the candidate and a legacy validator on separate
+   hotkeys with positive eligible scores. Keep the channel absent or revoked
+   and the legacy burn at 9,800 bps. Confirm both vote `200/9800/0` in
+   earned/burn/treasury order, and record the multisig's starting Alpha stake.
+2. **Activate:** finalize `200` earned and `9800` treasury. Record the
+   candidate's `200/0/9800` targets, then its finalized row and the treasury
+   credit. Keep observing the legacy row. Compare clipping and eventual
+   incentives rather than assuming proportional payouts. If running a
+   sub-threshold cohort, capture that diagnostic window separately from the
+   credit window; zero treasury credit can be expected below the threshold.
+3. **Update without restart:** finalize `200` earned and `8000` treasury. On
+   the same candidate process, confirm targets `200/1800/8000`, the finalized
+   row, and another treasury stake credit.
+4. **Revoke and drain:** finalize a revoke. Track pending candidate commits
+   through reveal or expiry; wait until treasury rows are replaced or no longer
+   eligible. Confirm the legacy split and a subsequent finalized epoch without
+   a treasury incentive credit. A revoke doesn't reverse a settled payout.
+5. **Verify custody:** in a separate window from the emission measurements,
+   approve a small test transfer of unlocked Alpha stake. After signer one,
+   record the pending call hash and timepoint and verify that no transfer
+   executed. Have a different member approve that call, then verify the
+   successful inner dispatch and the stake debit and destination credit. Use
+   same-subnet `transfer_stake`, not a liquid TAO transfer: the `StakeTransferred`
+   event amount is TAO, so read the Alpha amounts from the two positions.
+
+For each checkpoint record the chain genesis, runtime spec, finalized block
+hash and height, revision, owner record, validator process identity, and
+confirmed weight intents. For each measured epoch retain candidate and legacy
+weight rows with their UID identities, update heights, and effective active
+stake. Use the runtime's stake threshold, permit and activity masks at the
+epoch, not node count or free TAO. Retain the finalized incentives,
+withholding, and the balance delta for the exact `(netuid, treasury hotkey,
+multisig coldkey)` position. Exclude unrelated stake changes from credit
+windows. Use `treasury_preview read --at-block <finalized-height>
+--position-hotkey <hotkey> --position-coldkey <multisig>` with the same network
+and netuid for before/after stake in integer Alpha rao. Run the separate
+[staging soak gate](running_on_staging.md#testnet-soak-gate)
+on the exact candidate revision. Mock outputs or prepared weights alone don't
+qualify the release.
+
+Run `python -m scripts.verify_treasury_rehearsal --schema` for the evidence
+format and `python -m scripts.verify_treasury_rehearsal rehearsal.json` to
+check it. Keep the underlying finalized RPC records and events for review:
+the checker validates their recorded values, not chain provenance independently.
+
 ## Run a miner
 
 ```bash
