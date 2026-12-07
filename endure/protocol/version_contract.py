@@ -10,13 +10,13 @@ so constants cannot drift outside the contract again.
 from pathlib import Path
 
 ACTIVATED_VERSION_REGISTRY_DIGEST = (
-    "e927588fccf1b0ebc8ef809244583d83e6b16ad6a0c63a8207bd99c1905e61ae"
+    "881ebcf921a55c4e99d9de688aa4e9cc2e317902c263250ea96ff6d20df1be9a"
 )
 ACTIVATED_VERSION_HISTORY_DIGEST = (
     "548e8bcd146de07d0001ac2d4349a3ddceda5ede288f96a537a976cc1e62e5de"
 )
 
-# The staging registry must authorize this key and digest before public use.
+# The release guard checks this candidate's lease against staging history.
 TREASURY_LEASE_KEY = 2046
 
 WATCHED_PATHS = (
@@ -198,7 +198,11 @@ PREVIOUS_VERSION_DIGEST = (
 # 30d EMA by its maturity and holds back part of each (netuid, output) pair's
 # 5d score until its 30d record matures (blended_score, LONG_HORIZON_HOLD_BACK).
 # EMAs and pooling are unchanged.
+# 2046: testnet treasury routing (docs/specs/2026-11-30-treasury-emission-routing.md).
+# Watched policy binds the finalized record to the owner, checks recipient
+# eligibility and public custody, and validates the three-way encoded vote.
+# No valid active record means legacy allocation. No mainnet routing.
 CURRENT_VERSION_KEY = 2046
 CURRENT_VERSION_DIGEST = (
-    "bdeef31f220a5a93466f1e4a5c3ada988371306d559b3ab993a70a2f37975e06"
+    "da810a649f27ae8ed061c0052ee36c02cf97e603fa35865dcd65f2f1dbcecdf6"
 )

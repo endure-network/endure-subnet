@@ -246,11 +246,11 @@ def _decode_record(snapshot: TreasuryMetagraph, record: object) -> TreasuryRecor
         return TreasuryRecord(snapshot, "invalid")
     written = record.get("block")
     info = record.get("info")
-    if (
-        type(written) is not int
-        or not 0 < written <= snapshot.block
-        or not isinstance(info, Mapping)
-    ):
+    if type(written) is int and written > snapshot.block:
+        raise TreasurySnapshotError(
+            "treasury record write height is after its finalized snapshot"
+        )
+    if type(written) is not int or written <= 0 or not isinstance(info, Mapping):
         return TreasuryRecord(snapshot, "invalid")
     match info.get("fields"):
         case [{"BigRaw": str(raw), **extra}] if (

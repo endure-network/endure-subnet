@@ -1415,11 +1415,7 @@ class Validator(BaseValidatorNeuron):
                     self.metagraph.hotkeys,
                     self.scores,
                     int(self.uid),
-                    frozenset(
-                        hotkey
-                        for hotkey, score in self._blended_snapshot.items()
-                        if score > 0
-                    ),
+                    self._blended_snapshot,
                 )
                 record = None
                 owner = plan_result.recipient

@@ -291,8 +291,8 @@
     }
   ],
   "current_lease": {
-    "authority_sha256": "dcb6442ffead6f2a09f42bc02182735069a52e7ad8f576c2a1a7de6593a0fbb5",
-    "digest": "bdeef31f220a5a93466f1e4a5c3ada988371306d559b3ab993a70a2f37975e06",
+    "authority_sha256": "6423ec230550ffdefe4677aaa512fc0358f6daa4b1104227b124ee1dec0b6cd4",
+    "digest": "da810a649f27ae8ed061c0052ee36c02cf97e603fa35865dcd65f2f1dbcecdf6",
     "holder": "feat/treasury-emission-routing",
     "key": 2046
   },

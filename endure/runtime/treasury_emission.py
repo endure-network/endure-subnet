@@ -1,8 +1,8 @@
-"""Three-way target allocation, isolated until a new protocol key is approved."""
+"""Three-way target allocation for the treasury protocol lease."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
 from typing import Literal, TypedDict
@@ -12,6 +12,7 @@ from endure.runtime.treasury_config import (
     TreasuryMetagraph,
     TreasuryRecord,
     TreasuryShares,
+    TreasurySnapshotError,
     owner_controls_hotkey,
     treasury_uid,
 )
@@ -135,7 +136,7 @@ class TreasuryVoteInputs:
     local_hotkeys: Sequence[str]
     scores: Sequence[Decimal]
     validator_uid: int
-    positive_blended: frozenset[str]
+    blended_scores: Mapping[str, Decimal]
 
     def eligible_scores(self, owner: OwnerVoteRecipient) -> tuple[Decimal, ...]:
         if not 0 <= owner.uid < len(self.scores):
@@ -178,6 +179,9 @@ def allocate_treasury_vote(
         if route is None:
             return _legacy(legacy, "recipient_ineligible", block)
 
+    _require_known_custody(
+        vote.head.coldkeys, (uid for uid, score in enumerate(earned) if score > 0)
+    )
     shares = config.shares
     with localcontext(TR_CONTEXT):
         earned_share = Decimal(shares.earned_bps) / FULL_BURN_BPS
@@ -243,7 +247,8 @@ def _resolve_route(
         or uid >= len(vote.local_hotkeys)
         or vote.local_hotkeys[uid] != destination.hotkey
         or vote.local_hotkeys.count(destination.hotkey) != 1
-        or destination.hotkey in vote.positive_blended
+        or vote.blended_scores.get(destination.hotkey, Decimal(0)) > 0
+        or vote.scores[uid] > 0
     ):
         return None
     return TreasuryRoute(uid, destination)
@@ -263,6 +268,9 @@ def recheck_treasury_vote(
             "owner_snapshot_inconsistent",
             "Treasury authorizer changed before submission",
         )
+    _require_known_custody(
+        state.coldkeys, (uid for uid, weight in encoded if weight > 0)
+    )
     if (
         plan.route is not None
         and treasury_uid(state, plan.route.destination) != plan.route.uid
@@ -286,6 +294,18 @@ def recheck_treasury_vote(
                 "Encoded allocation differs from target beyond u16 rounding",
             )
     return report
+
+
+def _require_known_custody(coldkeys: Sequence[str], uids: Iterable[int]) -> None:
+    for uid in uids:
+        if (
+            not 0 <= uid < len(coldkeys)
+            or not isinstance(coldkeys[uid], str)
+            or not coldkeys[uid].strip()
+        ):
+            raise TreasurySnapshotError(
+                f"missing custody evidence for treasury vote UID {uid}"
+            )
 
 
 def _buckets(report: TreasuryAllocationReport) -> tuple[tuple[int, int], ...]:

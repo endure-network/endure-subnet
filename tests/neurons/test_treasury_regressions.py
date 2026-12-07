@@ -111,6 +111,56 @@ def test_voter_only_score_does_not_read_treasury_configuration(
     assert validator._emission_allocation["config_status"] == "no_eligible_scores"
 
 
+@pytest.mark.parametrize("stage", ["planning", "submission"])
+def test_treasury_vote_refuses_unknown_earned_miner_custody(
+    storage: Storage,
+    mock_validator_config: bt.Config,
+    enabled: None,
+    stage: str,
+) -> None:
+    chain = TreasuryReplayChain(storage)
+    record_resolved_scores(storage, chain)
+    validator = _start(chain, mock_validator_config)
+    chain.finalize(chain.update_text(200, 9800))
+
+    def lose_custody() -> None:
+        chain.coldkeys[1] = ""
+
+    if stage == "planning":
+        lose_custody()
+    else:
+        chain.before_prepare = lose_custody
+    validator.set_weights()
+
+    assert not chain.submissions
+    assert validator._emission_blocked_reason == "treasury_snapshot_inconsistent"
+
+
+@pytest.mark.parametrize("future", [False, True])
+def test_future_write_height_blocks_even_when_the_payload_is_malformed(
+    storage: Storage,
+    mock_validator_config: bt.Config,
+    enabled: None,
+    future: bool,
+) -> None:
+    chain = TreasuryReplayChain(storage)
+    record_resolved_scores(storage, chain)
+    validator = _start(chain, mock_validator_config)
+    chain.finalize("malformed")
+    if future:
+        assert isinstance(chain.record, dict)
+        chain.record["block"] = chain.finalized + 1
+
+    validator.set_weights()
+
+    if future:
+        assert not chain.submissions
+        assert validator._emission_blocked_reason == "treasury_snapshot_inconsistent"
+    else:
+        assert chain.submissions == [EARNED]
+        assert validator._emission_allocation["config_status"] == "invalid"
+
+
 def test_finality_advancing_past_planning_head_replans_on_same_attempt(
     storage: Storage,
     mock_validator_config: bt.Config,
