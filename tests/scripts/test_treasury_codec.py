@@ -14,7 +14,11 @@ from scalecodec import ScaleBytes
 from scalecodec.base import ScaleType
 from scalecodec.utils.ss58 import ss58_decode, ss58_encode
 
-from endure.protocol.consensus_policy import MAINNET_GENESIS_HASH, SN30_OWNER_HOTKEY
+from endure.protocol.consensus_policy import (
+    MAINNET_GENESIS_HASH,
+    SN30_OWNER_HOTKEY,
+    TESTNET_GENESIS_HASH,
+)
 from endure.runtime.treasury_config import read_treasury_record
 from scripts.treasury_preview import main
 from tests.scripts.treasury_metadata_v497 import treasury_runtime
@@ -48,10 +52,10 @@ def _info_bytes(payload: str) -> bytes:
     return b"\x04\x88" + compact_length + raw
 
 
-def _storage_address(name: str, owner: str) -> bytes:
+def _storage_address(name: str, owner: str, netuid: int) -> bytes:
     account = bytes.fromhex(ss58_decode(owner, 42))
     return bytes(xxh128(b"Commitments") + xxh128(name.encode())) + (
-        b"\x1e\x00" + bytes(two_x64_concat(account)) + b"\xe4"
+        netuid.to_bytes(2, "little") + bytes(two_x64_concat(account)) + b"\xe4"
     )
 
 
@@ -78,19 +82,22 @@ class FinalizedState:
     payload: str | None = None
     payer: str = COLD
     written: int = BLOCK - 1
+    netuid: int = 504
+    genesis: str = TESTNET_GENESIS_HASH
+    endpoint: str = "wss://test.finney.opentensor.ai:443"
 
 
 def _offline_connection(runtime: Runtime, state: FinalizedState) -> Mock:
     owner = state.snapshot.owner_hotkey
     storage: dict[bytes, bytes] = {}
     if state.payload is not None:
-        storage[_storage_address("ChannelCommitmentOf", owner)] = (
+        storage[_storage_address("ChannelCommitmentOf", owner, state.netuid)] = (
             (37).to_bytes(8, "little")
             + state.written.to_bytes(4, "little")
             + _info_bytes(state.payload)
         )
-        storage[_storage_address("ChannelReservePayerOf", owner)] = bytes.fromhex(
-            ss58_decode(state.payer, 42)
+        storage[_storage_address("ChannelReservePayerOf", owner, state.netuid)] = (
+            bytes.fromhex(ss58_decode(state.payer, 42))
         )
 
     def query_module(
@@ -105,7 +112,7 @@ def _offline_connection(runtime: Runtime, state: FinalizedState) -> Mock:
         return key.decode_scale_value(ScaleBytes(raw) if raw is not None else None)
 
     def metagraph(netuid: int, *, selected_indices: list[int], block: int) -> Snapshot:
-        assert netuid in (30, 31)
+        assert netuid == state.netuid
         assert block == BLOCK
         assert {0, 5, 6, 7, 52, 53, 57} <= set(selected_indices)
         return state.snapshot
@@ -113,7 +120,7 @@ def _offline_connection(runtime: Runtime, state: FinalizedState) -> Mock:
     def legacy(
         netuid: int, hotkey: str, block: int
     ) -> dict[str, dict[str, list[dict[str, str]]]]:
-        assert (netuid, hotkey, block) == (30, owner, BLOCK)
+        assert (netuid, hotkey, block) == (state.netuid, owner, BLOCK)
         raw = b"endure.burn_bps=6000"
         return {"info": {"fields": [{f"Raw{len(raw)}": f"0x{raw.hex()}"}]}}
 
@@ -127,6 +134,7 @@ def _offline_connection(runtime: Runtime, state: FinalizedState) -> Mock:
     chain = Mock(
         spec_set=[
             "substrate",
+            "chain_endpoint",
             "get_block_hash",
             "get_metagraph_info",
             "query_module",
@@ -136,8 +144,9 @@ def _offline_connection(runtime: Runtime, state: FinalizedState) -> Mock:
         ]
     )
     chain.substrate = substrate
+    chain.chain_endpoint = state.endpoint
     chain.get_block_hash.side_effect = {
-        0: MAINNET_GENESIS_HASH,
+        0: state.genesis,
         BLOCK: HEAD,
     }.__getitem__
     chain.get_metagraph_info.side_effect = metagraph
@@ -153,7 +162,7 @@ def test_read_reports_only_the_requested_finalized_custody_position(
     connect = _offline_connection(runtime, FinalizedState(payload=PROPOSED))
     connect.return_value.get_stake.side_effect = (
         lambda coldkey, hotkey, netuid, *, block: {
-            (CUSTODY, RECIPIENT, 30, BLOCK): Mock(rao=112_000_004),
+            (CUSTODY, RECIPIENT, 504, BLOCK): Mock(rao=112_000_004),
         }[(coldkey, hotkey, netuid, block)]
     )
     args = [
@@ -175,8 +184,8 @@ def test_read_reports_only_the_requested_finalized_custody_position(
     assert "not finalized" in capsys.readouterr().err
 
 
-def _args(action: str, netuid: int = 30) -> list[str]:
-    args = [action, "--network", "finney", "--netuid", str(netuid)]
+def _args(action: str, netuid: int = 504, *, network: str = "test") -> list[str]:
+    args = [action, "--network", network, "--netuid", str(netuid)]
     if action == "update":
         args += [
             "--earned-bps",
@@ -227,7 +236,7 @@ def test_write_reports_a_metadata_decodable_unsigned_call(
         else None
     )
     assert (report["genesis"], report["finalized_block"], report["finalized_hash"]) == (
-        MAINNET_GENESIS_HASH,
+        TESTNET_GENESIS_HASH,
         BLOCK,
         HEAD,
     )
@@ -239,7 +248,7 @@ def test_write_reports_a_metadata_decodable_unsigned_call(
         "set_commitment_to",
     )
     assert {arg["name"]: arg["value"] for arg in call["call_args"]} == {
-        "netuid": 30,
+        "netuid": 504,
         "mecid": 0,
         "channel": 228,
         "hotkey": OWNER,
@@ -247,7 +256,7 @@ def test_write_reports_a_metadata_decodable_unsigned_call(
         "max_burn": BURN_LIMIT,
     }
     assert bytes.fromhex(report["unsigned_call"][2:]) == (
-        bytes.fromhex("12031e0000e4" + ss58_decode(OWNER, 42))
+        bytes.fromhex("1203f80100e4" + ss58_decode(OWNER, 42))
         + _info_bytes(expected)
         + BURN_LIMIT.to_bytes(8, "little")
     )
@@ -315,11 +324,10 @@ def test_read_rejects_a_record_newer_than_its_finalized_snapshot(
         runtime, FinalizedState(payload=PROPOSED, written=BLOCK + 1)
     )
 
-    assert main(_args("read"), connect=connect) == 0
-
-    report = json.loads(capsys.readouterr().out)
-    assert report["status"] == "invalid"
-    assert "channel_targets" not in report
+    assert main(_args("read"), connect=connect) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "after its finalized snapshot" in captured.err
 
 
 @pytest.mark.parametrize(
@@ -373,17 +381,14 @@ def test_write_requires_a_public_signer_argument(action: str) -> None:
 
 @pytest.mark.parametrize("action", ["update", "revoke"])
 @pytest.mark.parametrize(
-    ("netuid", "signer", "snapshot"),
+    ("signer", "snapshot"),
     [
-        pytest.param(30, CUSTODY, Snapshot(), id="wrong-signer"),
+        pytest.param(CUSTODY, Snapshot(), id="wrong-signer"),
+        pytest.param(COLD, Snapshot(coldkeys=(CUSTODY, CUSTODY)), id="owner-not-owned"),
         pytest.param(
-            30, COLD, Snapshot(coldkeys=(CUSTODY, CUSTODY)), id="owner-not-owned"
+            COLD, Snapshot(hotkeys=(COLD, RECIPIENT)), id="owner-not-registered"
         ),
         pytest.param(
-            30, COLD, Snapshot(hotkeys=(COLD, RECIPIENT)), id="owner-not-registered"
-        ),
-        pytest.param(
-            30,
             COLD,
             Snapshot(
                 hotkeys=(OWNER, RECIPIENT, OWNER),
@@ -392,30 +397,82 @@ def test_write_requires_a_public_signer_argument(action: str) -> None:
             ),
             id="duplicate-owner",
         ),
-        pytest.param(
-            30,
-            COLD,
-            replace(Snapshot(), owner_hotkey=CUSTODY, hotkeys=(CUSTODY, RECIPIENT)),
-            id="wrong-mainnet-pin",
-        ),
-        pytest.param(31, COLD, Snapshot(), id="wrong-mainnet-netuid"),
     ],
 )
 def test_write_refuses_mismatched_finalized_authority_before_composition(
     runtime: Runtime,
     capsys: pytest.CaptureFixture[str],
     action: str,
-    netuid: int,
     signer: str,
     snapshot: Snapshot,
 ) -> None:
     connect = _offline_connection(runtime, FinalizedState(snapshot=snapshot))
 
-    assert (
-        main([*_args(action, netuid), "--signer-coldkey", signer], connect=connect) == 1
-    )
+    assert main([*_args(action), "--signer-coldkey", signer], connect=connect) == 1
 
     result = capsys.readouterr()
     assert result.out == ""
     assert result.err.startswith("treasury:")
     connect.return_value.substrate.compose_call.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("genesis", "netuid", "endpoint", "allowed"),
+    [
+        (MAINNET_GENESIS_HASH, 30, "ws://127.0.0.1:9944", False),
+        (TESTNET_GENESIS_HASH, 503, "ws://127.0.0.1:9944", False),
+        (HEAD, 30, "wss://unrecognized.example", False),
+        ("0x", 30, "ws://127.0.0.1:9944", False),
+        (HEAD, 2, "ws://127.0.0.1:9944", True),
+    ],
+)
+def test_update_uses_observed_genesis_and_actual_endpoint(
+    runtime: Runtime,
+    capsys: pytest.CaptureFixture[str],
+    genesis: str,
+    netuid: int,
+    endpoint: str,
+    allowed: bool,
+) -> None:
+    connect = _offline_connection(
+        runtime, FinalizedState(netuid=netuid, genesis=genesis, endpoint=endpoint)
+    )
+    result = main([*_args("update", netuid), "--signer-coldkey", COLD], connect=connect)
+    captured = capsys.readouterr()
+    if allowed:
+        assert result == 0
+        assert json.loads(captured.out)["netuid"] == netuid
+    else:
+        assert result == 1 and "unsigned treasury updates" in captured.err
+        connect.return_value.substrate.compose_call.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("netuid", "owner", "allowed"),
+    [
+        (30, OWNER, True),
+        (30, CUSTODY, False),
+        (31, OWNER, False),
+    ],
+)
+def test_mainnet_read_is_available_but_revoke_requires_the_pinned_owner_and_subnet(
+    runtime: Runtime,
+    capsys: pytest.CaptureFixture[str],
+    netuid: int,
+    owner: str,
+    allowed: bool,
+) -> None:
+    snapshot = replace(Snapshot(), owner_hotkey=owner, hotkeys=(owner, RECIPIENT))
+    connect = _offline_connection(
+        runtime,
+        FinalizedState(snapshot=snapshot, netuid=netuid, genesis=MAINNET_GENESIS_HASH),
+    )
+    assert main(_args("read", netuid, network="finney"), connect=connect) == 0
+    assert json.loads(capsys.readouterr().out)["genesis"] == MAINNET_GENESIS_HASH
+    args = [*_args("revoke", netuid, network="finney"), "--signer-coldkey", COLD]
+    assert main(args, connect=connect) == (0 if allowed else 1)
+    if allowed:
+        assert json.loads(capsys.readouterr().out)["payload"] == REVOKED
+    else:
+        assert "mainnet" in capsys.readouterr().err
+        connect.return_value.substrate.compose_call.assert_not_called()

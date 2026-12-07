@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections.abc import Callable, Sequence
 from contextlib import closing
@@ -12,9 +13,12 @@ import bittensor as bt
 from async_substrate_interface.errors import SubstrateRequestException
 
 from endure.protocol.consensus_policy import (
+    LOCAL_CHAIN_HOSTS,
     MAINNET_GENESIS_HASH,
     SN30_NETUID,
     SN30_OWNER_HOTKEY,
+    TESTNET_GENESIS_HASH,
+    endpoint_host,
     normalize_genesis_hash,
 )
 from endure.runtime.treasury_config import (
@@ -30,10 +34,12 @@ from endure.runtime.treasury_config import (
     revoke_payload,
     treasury_uid,
 )
+from endure.runtime.treasury_release import TREASURY_TESTNET_NETUID
 from endure.scoring.emission_policy import commitment_text, parse_burn_rate
 from endure.utils.logging import safe_error
 
 _MECHANISM_INDEX_STRIDE = 4096
+_GENESIS = re.compile(r"0x[0-9a-f]{64}")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -118,11 +124,7 @@ def _at_finalized_head(
         block = args.at_block
         head = chain.get_block_hash(block)
     genesis = normalize_genesis_hash(chain.get_block_hash(0))
-    preparing = args.action != "read"
-    if preparing and genesis == MAINNET_GENESIS_HASH and args.netuid != SN30_NETUID:
-        raise TreasuryConfigError(
-            f"mainnet treasury calls are scoped to netuid {SN30_NETUID}"
-        )
+    _require_prepare_authority(chain.chain_endpoint, args, genesis)
     record = read_treasury_record(chain, args.netuid, (block, head))
     snapshot = record.snapshot
     owner_hotkey, owner_coldkey = snapshot.owner_hotkey, snapshot.owner_coldkey
@@ -197,6 +199,37 @@ def _at_finalized_head(
                 "Amounts are targets. If the current earned bucket rounds to zero, validators use the legacy split and report unencodable."
             )
     print(json.dumps(report, indent=2))
+
+
+def _require_prepare_authority(
+    endpoint: str, args: argparse.Namespace, genesis: str
+) -> None:
+    if args.action != "update":
+        if (
+            args.action == "revoke"
+            and genesis == MAINNET_GENESIS_HASH
+            and args.netuid != SN30_NETUID
+        ):
+            raise TreasuryConfigError(
+                f"mainnet treasury revocation is scoped to netuid {SN30_NETUID}"
+            )
+        return
+    if genesis == MAINNET_GENESIS_HASH:
+        raise TreasuryConfigError(
+            "unsigned treasury updates are not supported on mainnet"
+        )
+    if genesis == TESTNET_GENESIS_HASH and args.netuid == TREASURY_TESTNET_NETUID:
+        return
+    if (
+        genesis != TESTNET_GENESIS_HASH
+        and _GENESIS.fullmatch(genesis)
+        and int(genesis, 16) != 0
+        and endpoint_host(endpoint) in LOCAL_CHAIN_HOSTS
+    ):
+        return
+    raise TreasuryConfigError(
+        "unsigned treasury updates require testnet subnet 504 or an isolated local chain"
+    )
 
 
 def main(
