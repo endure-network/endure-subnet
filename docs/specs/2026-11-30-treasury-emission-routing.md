@@ -44,8 +44,10 @@ After the existing due, ownership, and score gates, read the legacy plan and
 the latest finalized configuration. A valid active record overrides the
 legacy split. Missing, revoked, malformed, unsupported, or provably ineligible
 records use the legacy plan and report why. An unreadable channel blocks with
-`treasury_config_unavailable`; incoherent chain identity or incomplete custody
-and permit evidence blocks with `treasury_snapshot_inconsistent`. With no
+`treasury_config_unavailable`. A record written after its finalized snapshot,
+or missing chain custody for a positive earned UID at planning or a paid UID
+at submission, blocks with `treasury_snapshot_inconsistent`, as does incomplete
+treasury permit evidence. With no
 eligible positive score (including voter-only scores), skip the treasury read
 and preserve the legacy vote. If a valid split loses a positive bucket in u16
 encoding, use the whole legacy split with status `unencodable`; don't move the
@@ -57,16 +59,22 @@ vote uses its observed record. Pending commits and reveals are not rewritten.
 
 Candidate `/health` reports `runtime.emission_allocation` for the last prepared
 vote. It separates applied targets and encoded u16 totals, names the policy
-source and config height, and includes the requested targets on an unencodable
+source and finalized read height, and includes the requested targets on an unencodable
 fallback. It clears the old allocation on a refused attempt, failed submission,
-or mode change. Neither targets nor encoded units are incentive receipts.
+or mode change. On an active route, `emission_burn_bps` means burn only:
+use `emission_allocation.earned_bps` for the earned share, not its complement.
+Neither targets nor encoded units are incentive receipts.
 
 ## Operator preview
 
 Run the tool without a wallet. `update` and `revoke` produce unsigned SCALE
 call data and never sign or submit it. Pass the public address of the expected
-signer, the subnet owner coldkey that owns the registered owner hotkey. `read`
-describes finalized policy, not whether any validator applies it.
+signer, the subnet owner coldkey that owns the registered owner hotkey.
+`update` only prepares calls for verified testnet subnet `504` or an isolated
+loopback chain. Mainnet SN30 reads and pinned-owner revocation remain available
+without enabling routing. `read` describes finalized policy, not whether any
+validator applies it. Check the fee, deposit, and channel burn before signing;
+`--max-burn-rao` is a limit, not a quote.
 
 ```bash
 python -m scripts.treasury_preview preview --earned-bps 200 --treasury-bps 8000
@@ -117,8 +125,10 @@ codec checks don't establish dispatch, payment, or migration behavior; qualify
 these on the exact activation runtime, not the older pinned CI image.
 
 The [protocol registry](../protocol_versions.md) binds the `2046` candidate to
-a digest covering routing, parsing, and the deployment gate. Use the normal
-staging promotion; the lease is not an activation receipt.
+a digest covering record authentication and parsing, recipient eligibility,
+allocation, prepared-vote rechecks, and deployment policy. The validator and
+RPC adapters collect facts and invoke those rules. The lease is not an
+activation receipt.
 
 The `2046` candidate enables public channel reads only for served Alpha Risk on the
 verified testnet genesis, netuid `504`, with `--endure.serving_stage testnet`.

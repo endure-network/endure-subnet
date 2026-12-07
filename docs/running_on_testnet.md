@@ -112,24 +112,24 @@ validator on the local endpoint only. The older pinned CI image does not
 exercise treasury dispatch. Use real chain commit/reveal where available;
 mark direct weights separately and repeat with commit/reveal on testnet.
 
-Before publishing, register a dedicated treasury hotkey owned by a test
-2-of-3 multisig, not by the subnet owner and not used for forecasts, validation,
-or delegation. Verify the registration and stake tuple on the target subnet,
-and check that collateral locks and auto-staking won't obscure the credit.
+Before publishing, register a dedicated treasury hotkey under the designated
+test custody coldkey, not the subnet owner coldkey. Don't use it for forecasts,
+validation, or delegation. Verify the registration and stake position, and
+check that collateral locks and auto-staking won't obscure the credit. If
+custody uses a multisig, check its spending quorum separately during treasury
+setup. This rehearsal does not require or authorize a transfer.
 Use the [unsigned owner tool](specs/2026-11-30-treasury-emission-routing.md#operator-preview)
 to read back the owner and channel and prepare each update or revoke. The
 authorized test owner signs separately after checking the chain, call, and fee.
 
-1. **Legacy baseline:** start the candidate and a legacy validator on separate
-   hotkeys with positive eligible scores. Keep the channel absent or revoked
-   and the legacy burn at 9,800 bps. Confirm both vote `200/9800/0` in
-   earned/burn/treasury order, and record the multisig's starting Alpha stake.
+1. **Legacy baseline:** run one key `2046` validator with current key `2046`
+   miners until it has positive eligible scores. Keep the channel absent or
+   revoked and the legacy burn at 9,800 bps. Confirm finalized weights for
+   `200/9800/0` in earned/burn/treasury order. Record the starting Alpha stake.
 2. **Activate:** finalize `200` earned and `9800` treasury. Record the
    candidate's `200/0/9800` targets, then its finalized row and the treasury
-   credit. Keep observing the legacy row. Compare clipping and eventual
-   incentives rather than assuming proportional payouts. If running a
-   sub-threshold cohort, capture that diagnostic window separately from the
-   credit window; zero treasury credit can be expected below the threshold.
+   credit. Compare clipping and eventual incentives rather than assuming
+   proportional payouts.
 3. **Update without restart:** finalize `200` earned and `8000` treasury. On
    the same candidate process, confirm targets `200/1800/8000`, the finalized
    row, and another treasury stake credit.
@@ -137,33 +137,38 @@ authorized test owner signs separately after checking the chain, call, and fee.
    through reveal or expiry; wait until treasury rows are replaced or no longer
    eligible. Confirm the legacy split and a subsequent finalized epoch without
    a treasury incentive credit. A revoke doesn't reverse a settled payout.
-5. **Verify custody:** in a separate window from the emission measurements,
-   approve a small test transfer of unlocked Alpha stake. After signer one,
-   record the pending call hash and timepoint and verify that no transfer
-   executed. Have a different member approve that call, then verify the
-   successful inner dispatch and the stake debit and destination credit. Use
-   same-subnet `transfer_stake`, not a liquid TAO transfer: the `StakeTransferred`
-   event amount is TAO, so read the Alpha amounts from the two positions.
 
-For each checkpoint record the chain genesis, runtime spec, finalized block
-hash and height, revision, owner record, validator process identity, and
-confirmed weight intents. For each measured epoch retain candidate and legacy
-weight rows with their UID identities, update heights, and effective active
-stake. Use the runtime's stake threshold, permit and activity masks at the
-epoch, not node count or free TAO. Retain the finalized incentives,
-withholding, and the balance delta for the exact `(netuid, treasury hotkey,
-multisig coldkey)` position. Exclude unrelated stake changes from credit
-windows. Use `treasury_preview read --at-block <finalized-height>
---position-hotkey <hotkey> --position-coldkey <multisig>` with the same network
-and netuid for before/after stake in integer Alpha rao. Run the separate
-[staging soak gate](running_on_staging.md#testnet-soak-gate)
-on the exact candidate revision. Mock outputs or prepared weights alone don't
-qualify the release.
+Capture four finalized observation windows from the same validator process;
+record the revoke as a separate event before the post-drain window. Pin the
+chain genesis, runtime spec, blocks, exact source revision and image digest,
+content revision, owner policy, confirmed weight intents, and actual weight
+rows with recipient UIDs. Mark direct weights separately from chain
+commit/reveal. Record outside validators only if observed, with effective
+active stake where available. Do not start a second miner fleet or infer
+compatibility or payout behavior from unobserved validators.
+
+Retain finalized incentives, withholding, and the credit and balance delta
+for the exact `(netuid, treasury hotkey, custody coldkey)` position. Exclude
+unrelated stake changes. Use `treasury_preview read --at-block <finalized-height>
+--position-hotkey <hotkey> --position-coldkey <custody-coldkey>` with the same
+network and netuid for before/after balances in integer Alpha rao. Run the
+[staging soak gate](running_on_staging.md#testnet-soak-gate) on the exact
+candidate revision. Mock outputs or prepared weights alone don't qualify it.
 
 Run `python -m scripts.verify_treasury_rehearsal --schema` for the evidence
-format and `python -m scripts.verify_treasury_rehearsal rehearsal.json` to
-check it. Keep the underlying finalized RPC records and events for review:
-the checker validates their recorded values, not chain provenance independently.
+format. From the approved checkout, pass the independently recorded source SHA,
+image digest, content revision, and designated public account IDs (32-byte `0x` hex):
+
+```bash
+python -m scripts.verify_treasury_rehearsal rehearsal.json \
+  --expected-source-sha "$SOURCE_SHA" --expected-image-digest "$IMAGE_DIGEST" \
+  --expected-content-revision "$(python -m scripts.content_revision)" \
+  --treasury-hotkey "$TREASURY_ACCOUNT_ID" --custody-owner "$CUSTODY_ACCOUNT_ID"
+```
+
+For a local rehearsal, also pass `--local-genesis` with its independently
+recorded hash. Keep the finalized RPC records and events for review: the
+checker validates recorded values, not chain provenance independently.
 
 ## Run a miner
 
