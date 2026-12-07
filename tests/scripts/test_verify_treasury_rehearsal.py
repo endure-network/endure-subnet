@@ -6,11 +6,18 @@ from typing import Final
 
 import pytest
 from pydantic import JsonValue, ValidationError
+from scalecodec.utils.ss58 import ss58_encode
 
-from scripts.verify_treasury_rehearsal import EvidenceError, Manifest, verify
+from endure.protocol.consensus_policy import MAINNET_GENESIS_HASH, TESTNET_GENESIS_HASH
+from endure.protocol.version_contract import CURRENT_VERSION_DIGEST
+from endure.protocol.weight_intent import (
+    WeightIntentPayload,
+    canonical_weight_intent_hash,
+)
+from scripts.verify_treasury_rehearsal import EvidenceError, Expected, Manifest, verify
 
-ACCOUNT: Final = "0x3ffd20eb97bafd6f5af8d026cd11101f1553fa9cb4b8a37d1721314fbbb48fc5"
-CALL_HASH: Final = "0x5f930c75da61bb2e31b5b9426e3a4d8ff9582cade2dc31c6b202e17cecdd97af"
+SOURCE: Final = "ab" * 20
+IMAGE: Final = "sha256:" + "cd" * 32
 type Record = dict[str, JsonValue]
 
 
@@ -19,96 +26,135 @@ def _id(byte: int) -> str:
 
 
 @pytest.fixture
-def evidence() -> Record:
+def expected() -> Expected:
+    return Expected(
+        source_sha=SOURCE,
+        image_digest=IMAGE,
+        content_revision="cd" * 32,
+        treasury_hotkey=_id(4),
+        custody_owner=_id(5),
+    )
+
+
+def _evidence(genesis: str, netuid: int) -> Record:
     chain: Record = {
-        "genesis_hash": _id(255),
+        "genesis_hash": genesis,
         "spec_name": "subtensor",
         "spec_version": 497,
-        "netuid": 2,
+        "netuid": netuid,
     }
-    position: Record = {"netuid": 2, "hotkey": _id(4), "coldkey": ACCOUNT}
-    candidate: Record = {"digest": _id(5), "version_key": 2046}
-    legacy: Record = {"digest": _id(6), "version_key": 2045}
-    first: Record = {"block": 38, "index": 2}
-    second: Record = {"block": 39, "index": 3}
-    policy: Record = {"owner_coldkey": _id(7), "legacy_burn_bps": 9800}
+    position: Record = {"netuid": netuid, "hotkey": _id(4), "coldkey": _id(5)}
+    hotkeys = [_id(i) for i in (7, 8, 4, 9, 10, 11)]
+    owner: Record = {"uid": 0, "hotkey": hotkeys[0]}
+    policy: Record = {
+        "owner": owner,
+        "owner_coldkey": _id(6),
+        "legacy_burn_bps": 9800,
+        "routed_split_bps": None,
+        "recipient": None,
+        "reserve_payer": _id(6),
+    }
     windows: list[JsonValue] = []
-    for phase, base, channel, split, credit in (
-        ("baseline", 1, "absent", [200, 9800, 0], 0),
-        ("route_9800", 8, "active", [200, 0, 9800], 20),
-        ("route_8000", 15, "active", [200, 1800, 8000], 13),
-        ("post_drain", 32, "revoke", [200, 9800, 0], 0),
+    for phase, base, channel, split, weights, balance, credit in (
+        ("baseline", 1, "absent", [200, 9800, 0], [65535, 0, 446, 891], 500, 0),
+        ("route_9800", 8, "active", [200, 0, 9800], [0, 65535, 446, 891], 500, 20),
+        (
+            "route_8000",
+            15,
+            "active",
+            [200, 1800, 8000],
+            [14745, 65535, 546, 1092],
+            520,
+            13,
+        ),
+        ("post_drain", 32, "revoke", [200, 9800, 0], [65535, 0, 446, 891], 533, 0),
     ):
         active = channel == "active"
-        block = 28 if phase == "post_drain" else base + 1
+        submitted = 28 if phase == "post_drain" else base + 1
+        encoded = tuple(
+            (uid, w) for uid, w in zip((0, 2, 3, 4), weights, strict=True) if w
+        )
+        intent = canonical_weight_intent_hash(
+            WeightIntentPayload(
+                protocol_version_key=2046,
+                chain_identity=genesis,
+                netuid=netuid,
+                validator_uid=1,
+                validator_hotkey=ss58_encode(hotkeys[1][2:], 42),
+                targets=tuple(
+                    (uid, ss58_encode(hotkeys[uid][2:], 42), w) for uid, w in encoded
+                ),
+            )
+        )
         window: Record = {
             "phase": phase,
             "policy": {
                 **policy,
                 "block": base,
                 "channel": channel,
-                "reserve_payer": None if channel == "absent" else _id(7),
+                "reserve_payer": None if channel == "absent" else _id(6),
                 "routed_split_bps": [*split] if active else None,
-                "recipient": position if active else None,
+                "recipient": position.copy() if active else None,
             },
-            "process_instance": "run-1",
             "start_block": base + 3,
             "epoch_block": base + 4,
             "end_block": base + 5,
             "registered_uid_count": 6,
-            "applied_split_bps": [*split],
-            "rows": [
-                {
-                    "hotkey": _id(8),
-                    "uid": 1,
-                    "build": candidate.copy(),
-                    "submitted_block": block,
-                    "applied_block": block + 1,
-                    "raw_stake": 30,
-                    "effective_stake": 60,
-                    "encoded_buckets_u16": [weight * 6 for weight in split],
-                    "treasury_pre_clip": split[2],
-                    "treasury_post_clip": split[2] - 100 if active else 0,
-                },
-                {
-                    "hotkey": _id(9),
-                    "uid": 2,
-                    "build": legacy.copy(),
-                    "submitted_block": block,
-                    "applied_block": block + 1,
-                    "raw_stake": 70,
-                    "effective_stake": 40,
-                    "encoded_buckets_u16": [1200, 58800, 0],
-                    "treasury_pre_clip": 0,
-                    "treasury_post_clip": 0,
-                },
+            "registrations": [
+                {"uid": uid, "hotkey": hotkey} for uid, hotkey in enumerate(hotkeys)
             ],
+            "treasury_uid": 2,
+            "applied_split_bps": [*split],
+            "candidate_row": {
+                "hotkey": hotkeys[1],
+                "uid": 1,
+                "process_instance": "run-1",
+                "intent_hash": intent,
+                "submission": {
+                    "mode": "cr4",
+                    "block": submitted,
+                    "extrinsic_index": 1,
+                    "extrinsic_hash": _id(submitted + 100),
+                    "hotkey": hotkeys[1],
+                    "netuid": netuid,
+                    "version_key": 2046,
+                    "success": True,
+                    "reveal": {
+                        "block": submitted + 1,
+                        "event_index": 2,
+                        "hotkey": hotkeys[1],
+                        "netuid": netuid,
+                    },
+                },
+                "observed_block": base + 4,
+                "applied_block": submitted + 1,
+                "raw_stake": 30,
+                "effective_stake": 60,
+                "targets": [{"uid": uid, "weight": w} for uid, w in encoded],
+                "treasury_pre_clip": split[2],
+                "treasury_post_clip": split[2] - 100 if active else 0,
+            },
             "before": {
+                "block": base + 3,
                 "position": position.copy(),
-                "registered_coldkey": ACCOUNT,
-                "balance_alpha_rao": {
-                    "baseline": 500,
-                    "route_9800": 500,
-                    "route_8000": 520,
-                    "post_drain": 533,
-                }[phase],
+                "registered_coldkey": _id(5),
+                "balance_alpha_rao": balance,
             },
             "after": {
+                "block": base + 5,
                 "position": position.copy(),
-                "registered_coldkey": ACCOUNT,
-                "balance_alpha_rao": {
-                    "baseline": 500,
-                    "route_9800": 500,
-                    "route_8000": 520,
-                    "post_drain": 533,
-                }[phase]
-                + credit,
+                "registered_coldkey": _id(5),
+                "balance_alpha_rao": balance + credit,
             },
-            "gross_credit_alpha_rao": credit,
+            "alpha_receipt": {
+                "block": base + 4,
+                "position": position.copy(),
+                "gross_credit_alpha_rao": credit,
+            },
         }
         windows.append(window)
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "chain": chain,
         "blocks": [
             {
@@ -118,90 +164,78 @@ def evidence() -> Record:
                 "chain": chain.copy(),
                 "finalized": True,
             }
-            for n in range(1, 40)
+            for n in range(1, 38)
         ],
-        "candidate_build": candidate,
-        "legacy_build": legacy,
-        "candidate_hotkey": _id(8),
+        "candidate": {
+            "process_instance": "run-1",
+            "hotkey": hotkeys[1],
+            "source_revision": SOURCE,
+            "image_digest": IMAGE,
+            "content_revision": "cd" * 32,
+            "version_key": 2046,
+            "protocol_digest": f"0x{CURRENT_VERSION_DIGEST}",
+        },
         "position": position,
         "windows": windows,
         "revoke": {
-            **policy,
-            "block": 24,
-            "channel": "revoke",
-            "reserve_payer": _id(7),
-            "routed_split_bps": None,
-            "recipient": None,
+            "policy": {**policy, "block": 24, "channel": "revoke"},
+            "event_index": 1,
         },
         "drain": {
             "last_pre_revoke_reveal_block": 26,
             "rollover_block": 30,
             "pending_pre_revoke_reveals": 0,
         },
-        "custody": {
-            "signers": [_id(3), _id(1), _id(2)],
-            "destination": _id(10),
-            "amount_alpha_rao": 100,
-            "max_amount_alpha_rao": 200,
-            "call_scale_hex": "0x0500",
-            "approval": {
-                "at": first,
-                "account": ACCOUNT,
-                "signer": _id(1),
-                "call_hash": CALL_HASH,
-                "pending_when": first.copy(),
-                "pending_call_hash": CALL_HASH,
-                "pending_approvals": [_id(1)],
-                "executed": False,
-                "source_balance_alpha_rao": 533,
-                "destination_balance_alpha_rao": 23,
-            },
-            "execution": {
-                "at": second,
-                "account": ACCOUNT,
-                "signer": _id(2),
-                "call_hash": CALL_HASH,
-                "approval_timepoint": first.copy(),
-                "result": "Ok",
-                "pending_cleared": True,
-            },
-            "transfer": {
-                "at": second.copy(),
-                "source": ACCOUNT,
-                "destination": _id(10),
-                "hotkey": _id(4),
-                "origin_netuid": 2,
-                "destination_netuid": 2,
-                "source_before_alpha_rao": 533,
-                "source_after_alpha_rao": 433,
-                "destination_before_alpha_rao": 23,
-                "destination_after_alpha_rao": 122,
-            },
-        },
     }
+
+
+@pytest.fixture
+def evidence() -> Record:
+    return _evidence(TESTNET_GENESIS_HASH, 504)
 
 
 def _replace(parent: JsonValue, path: str, replacement: JsonValue) -> None:
     key, _, rest = path.partition(".")
-    if isinstance(parent, list):
-        if rest:
-            _replace(parent[int(key)], rest, replacement)
-        else:
-            parent[int(key)] = replacement
-    elif isinstance(parent, dict):
-        if rest:
-            _replace(parent[key], rest, replacement)
-        else:
-            parent[key] = replacement
-    else:
-        pytest.fail(f"invalid fixture path: {path}")
+    match parent:
+        case list():
+            if rest:
+                _replace(parent[int(key)], rest, replacement)
+            else:
+                parent[int(key)] = replacement
+        case dict():
+            if rest:
+                _replace(parent[key], rest, replacement)
+            else:
+                parent[key] = replacement
+        case _:
+            pytest.fail(f"invalid fixture path: {path}")
 
 
-def test_cli_accepts_mixed_stake_and_preserves_clipping(
-    evidence: Record, tmp_path: Path
+def _parse(evidence: Record) -> Manifest:
+    return Manifest.model_validate_json(json.dumps(evidence))
+
+
+@pytest.mark.parametrize("pinned", [True, False])
+def test_cli_checks_candidate_only_and_requires_independent_release_pins(
+    evidence: Record,
+    expected: Expected,
+    tmp_path: Path,
+    pinned: bool,
 ) -> None:
     manifest_path = tmp_path / "evidence.json"
     manifest_path.write_text(json.dumps(evidence), encoding="utf-8")
+    pins = [
+        "--expected-source-sha",
+        expected.source_sha,
+        "--expected-image-digest",
+        expected.image_digest,
+        "--expected-content-revision",
+        expected.content_revision,
+        "--treasury-hotkey",
+        expected.treasury_hotkey,
+        "--custody-owner",
+        expected.custody_owner,
+    ]
 
     result = subprocess.run(
         [
@@ -210,117 +244,204 @@ def test_cli_accepts_mixed_stake_and_preserves_clipping(
             "-m",
             "scripts.verify_treasury_rehearsal",
             str(manifest_path),
+            *(pins if pinned else pins[4:]),
         ],
         capture_output=True,
         text=True,
         timeout=10,
-        check=True,
+        check=False,
     )
 
-    _, report = result.stdout.split("\n", 1)
-    windows = json.loads(report)
-    assert [w["gross_credit_alpha_rao"] for w in windows] == [0, 20, 13, 0]
-    routed = windows[1]
-    assert routed["candidate"] == {"raw": 30, "effective": 60}
-    assert routed["legacy"] == {"raw": 70, "effective": 40}
-    assert routed["candidate_raw_share"] == [30, 100]
-    assert routed["candidate_effective_share"] == [60, 100]
+    if not pinned:
+        assert result.returncode == 1
+        assert "source_sha" in result.stderr and "image_digest" in result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    caveat, body = result.stdout.split("\n", 1)
+    report = json.loads(body)
+    assert "Operator-captured" in caveat
+    assert report["records_testnet_cr4"] is True
+    assert [w["encoded_buckets"] for w in report["windows"]] == [
+        [1337, 65535, 0],
+        [1337, 0, 65535],
+        [1638, 14745, 65535],
+        [1337, 65535, 0],
+    ]
     assert [
-        (row["hotkey"], row["treasury_pre_clip"], row["treasury_post_clip"])
-        for row in routed["clipped_rows"]
-    ] == [(_id(8), 9800, 9700)]
+        w["alpha_receipt"]["gross_credit_alpha_rao"] for w in report["windows"]
+    ] == [0, 20, 13, 0]
+
+
+def test_revoked_baseline_accepts_stale_outside_row_with_wide_earned_aggregate(
+    evidence: Record,
+    expected: Expected,
+) -> None:
+    _replace(evidence, "windows.0.policy.channel", "revoke")
+    _replace(evidence, "windows.0.policy.reserve_payer", _id(6))
+    _replace(
+        evidence,
+        "windows.0.outside_rows",
+        [
+            {
+                "uid": 5,
+                "hotkey": _id(11),
+                "last_update_block": 0,
+                "version_key": 14,
+                "targets": [
+                    {"uid": 3, "weight": 65535},
+                    {"uid": 4, "weight": 65535},
+                    {"uid": 2, "weight": 2},
+                ],
+            }
+        ],
+    )
+
+    report = verify(_parse(evidence), expected)
+
+    assert report.windows[0].outside_observed_buckets == ((131070, 0, 2),)
+    assert report.records_testnet_cr4
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_direct_evidence_is_consistent_but_not_qualified_for_shared_testnet(
+    expected: Expected,
+    *,
+    local: bool,
+) -> None:
+    if local:
+        expected = expected.model_copy(update={"local_genesis": _id(250)})
+    evidence = _evidence(_id(250), 2) if local else _evidence(TESTNET_GENESIS_HASH, 504)
+    _replace(evidence, "windows.0.candidate_row.submission.mode", "direct")
+    _replace(evidence, "windows.0.candidate_row.submission.reveal", None)
+    _replace(evidence, "windows.0.candidate_row.applied_block", 2)
+
+    report = verify(_parse(evidence), expected)
+
+    assert not report.records_testnet_cr4
+    assert report.windows[0].candidate_row.submission.mode == "direct"
+
+
+@pytest.mark.parametrize(
+    ("genesis", "netuid", "local_genesis", "error"),
+    [
+        (MAINNET_GENESIS_HASH, 504, MAINNET_GENESIS_HASH, "mainnet"),
+        (TESTNET_GENESIS_HASH, 2, None, "netuid 504"),
+        (TESTNET_GENESIS_HASH, 504, TESTNET_GENESIS_HASH, "isolated local"),
+        (_id(250), 504, None, "recognized public testnet"),
+        (_id(250), 2, _id(251), "isolated local"),
+    ],
+)
+def test_rejects_wrong_chain_even_with_consistent_pins(
+    expected: Expected,
+    genesis: str,
+    netuid: int,
+    local_genesis: str | None,
+    error: str,
+) -> None:
+    with pytest.raises(EvidenceError, match=error):
+        verify(
+            _parse(_evidence(genesis, netuid)),
+            expected.model_copy(update={"local_genesis": local_genesis}),
+        )
 
 
 @pytest.mark.parametrize(
     ("path", "value", "error"),
     [
+        ("candidate.source_revision", "ac" * 20, "source revision mismatch"),
+        ("candidate.image_digest", "sha256:" + "ef" * 32, "image digest mismatch"),
+        ("candidate.content_revision", "ef" * 32, "content revision mismatch"),
+        ("candidate.version_key", 2045, "protocol contract"),
+        ("candidate.protocol_digest", _id(12), "protocol contract"),
+        ("position.hotkey", _id(12), "designated treasury hotkey"),
+        ("position.coldkey", _id(12), "designated treasury hotkey"),
         ("windows.1.after.balance_alpha_rao", 500, "does not reconcile"),
-        ("windows.2.before.registered_coldkey", _id(10), "wrong owned Alpha position"),
-        ("windows.2.after.position.netuid", 3, "wrong owned Alpha position"),
-        ("windows.2.rows.0.build.version_key", 2044, "unknown row build/version"),
-        ("windows.2.rows.1.uid", 1, "duplicate voter"),
+        ("windows.2.before.registered_coldkey", _id(12), "wrong owned Alpha"),
+        ("windows.2.after.block", 19, "endpoint block"),
+        ("windows.2.alpha_receipt.position.netuid", 3, "Alpha receipt position"),
+        ("windows.2.alpha_receipt.block", 20, "Alpha receipt position or epoch"),
+        ("windows.1.policy.recipient.hotkey", _id(12), "recipient mismatch"),
+        ("windows.2.treasury_uid", 3, "owner or treasury UID/hotkey mismatch"),
         (
-            "windows.1.rows.0.encoded_buckets_u16",
-            [58800, 0, 1200],
-            "rounding tolerance",
+            "windows.2.registrations.0.hotkey",
+            _id(12),
+            "owner or treasury UID/hotkey mismatch",
         ),
-        ("windows.1.rows.0.treasury_post_clip", 9801, "invalid clipping"),
-        ("windows.1.phase", "route_8000", "in order"),
-        ("windows.2.process_instance", "new-run", "process restarted"),
-        ("revoke.channel", "absent", "wrong channel state"),
+        ("windows.2.registrations.5.uid", 6, "registration UID out of range"),
+        ("windows.2.candidate_row.targets.2.uid", 2, "duplicate target UID"),
+        ("windows.2.candidate_row.targets.2.uid", 6, "target UID missing"),
+        ("windows.1.candidate_row.targets.0.weight", 65534, "not max-scaled"),
+        ("windows.0.candidate_row.targets.1.weight", 455, "rounding tolerance"),
+        ("windows.1.candidate_row.targets.1.weight", 500, "rounding tolerance"),
+        ("windows.2.candidate_row.targets.2.weight", 600, "rounding tolerance"),
+        ("windows.3.candidate_row.targets.1.weight", 455, "rounding tolerance"),
+        ("windows.1.candidate_row.targets.1.weight", 447, "confirmed intent hash"),
+        (
+            "windows.1.candidate_row.treasury_post_clip",
+            9801,
+            "invalid candidate clipping",
+        ),
+        (
+            "windows.1.candidate_row.treasury_post_clip",
+            0,
+            "no surviving candidate treasury weight",
+        ),
+        (
+            "windows.1.phase",
+            "route_8000",
+            "baseline, route_9800, route_8000, post_drain in order",
+        ),
+        ("windows.2.candidate_row.process_instance", "new-run", "process instance"),
+        ("windows.2.candidate_row.submission.version_key", 2045, "submission identity"),
+        ("windows.2.candidate_row.submission.hotkey", _id(12), "submission identity"),
+        ("windows.2.candidate_row.submission.reveal", None, "finalized CR4 reveal"),
+        ("windows.2.candidate_row.submission.reveal.block", 18, "finalized CR4 reveal"),
+        (
+            "windows.2.candidate_row.submission.reveal.hotkey",
+            _id(12),
+            "finalized CR4 reveal",
+        ),
+        ("windows.2.candidate_row.submission.mode", "direct", "direct submission"),
+        ("windows.2.candidate_row.observed_block", 18, "out-of-window"),
+        ("revoke.policy.channel", "absent", "wrong channel state"),
         ("windows.3.applied_split_bps", [200, 1800, 8000], "wrong prepared split"),
-        ("windows.3.rows.0.submitted_block", 25, "stale or out-of-window"),
-        ("windows.3.rows.0.applied_block", 31, "not active at rollover"),
+        ("windows.3.candidate_row.submission.block", 25, "stale or out-of-window"),
+        ("windows.3.candidate_row.applied_block", 31, "not active at rollover"),
         ("drain.last_pre_revoke_reveal_block", 31, "anchors out of order"),
         ("blocks.0.chain.spec_version", 496, "chain/spec/netuid mismatch"),
         ("blocks.0.hash_at_height", _id(100), "hash lookup mismatch"),
         ("blocks.1.height", 1, "strictly increasing"),
-        ("blocks.38.height", 40, "missing finalized block pins"),
-        ("custody.signers", [_id(1), _id(1), _id(2)], "duplicate configured signer"),
-        ("custody.signers", [_id(1), _id(2), _id(10)], "derived account mismatch"),
-        ("custody.execution.signer", _id(10), "signer is not a member"),
-        ("custody.execution.signer", _id(1), "reused first signer"),
-        ("custody.approval.pending_approvals", [_id(2)], "wrong pending approver"),
-        ("custody.approval.pending_call_hash", _id(10), "pending call hash mismatch"),
-        (
-            "custody.execution.approval_timepoint.index",
-            0,
-            "approval timepoint mismatch",
-        ),
-        ("custody.max_amount_alpha_rao", 99, "exceeds spend cap"),
-        ("custody.transfer.at.index", 2, "transfer receipt does not match"),
-        ("custody.transfer.destination", _id(11), "transfer receipt does not match"),
-        ("custody.transfer.destination_netuid", 3, "transfer receipt does not match"),
-        (
-            "custody.approval.source_balance_alpha_rao",
-            532,
-            "stake changed before execution",
-        ),
-        ("custody.transfer.source_after_alpha_rao", 500, "Alpha stake debit or credit"),
-        (
-            "custody.transfer.destination_after_alpha_rao",
-            23,
-            "Alpha stake debit or credit",
-        ),
-        ("windows.1.rows.0.treasury_post_clip", 0, "no surviving treasury weight"),
+        ("blocks.36.height", 40, "missing finalized block pins"),
     ],
 )
 def test_rejects_inconsistent_evidence(
-    evidence: Record, path: str, value: JsonValue, error: str
+    evidence: Record,
+    expected: Expected,
+    path: str,
+    value: JsonValue,
+    error: str,
 ) -> None:
     _replace(evidence, path, value)
-    manifest = Manifest.model_validate_json(json.dumps(evidence))
 
     with pytest.raises(EvidenceError, match=error):
-        verify(manifest)
+        verify(_parse(evidence), expected)
 
 
 @pytest.mark.parametrize(
-    ("index", "credit", "error"),
-    [
-        (1, 0, "missing positive Alpha credit"),
-        (2, 0, "missing positive Alpha credit"),
-        (3, 5, "unexpected Alpha credit outside active routing"),
-    ],
+    ("index", "credit", "start"), [(1, 0, 500), (2, 0, 520), (3, 5, 533)]
 )
 def test_credit_must_match_phase_even_when_balances_reconcile(
-    evidence: Record, index: int, credit: int, error: str
+    evidence: Record,
+    expected: Expected,
+    index: int,
+    credit: int,
+    start: int,
 ) -> None:
-    _replace(evidence, f"windows.{index}.gross_credit_alpha_rao", credit)
-    start = {1: 500, 2: 520, 3: 533}[index]
+    _replace(evidence, f"windows.{index}.alpha_receipt.gross_credit_alpha_rao", credit)
     _replace(evidence, f"windows.{index}.after.balance_alpha_rao", start + credit)
 
-    with pytest.raises(EvidenceError, match=error):
-        verify(Manifest.model_validate_json(json.dumps(evidence)))
-
-
-def test_requires_legacy_cohort_even_with_fresh_candidate(evidence: Record) -> None:
-    manifest = Manifest.model_validate_json(json.dumps(evidence))
-    baseline, *rest = manifest.windows
-    baseline = baseline.model_copy(update={"rows": baseline.rows[:1]})
-
-    with pytest.raises(EvidenceError, match="both voting stake cohorts"):
-        verify(manifest.model_copy(update={"windows": (baseline, *rest)}))
+    with pytest.raises(EvidenceError, match="wrong Alpha credit for phase"):
+        verify(_parse(evidence), expected)
 
 
 @pytest.mark.parametrize(
@@ -328,16 +449,18 @@ def test_requires_legacy_cohort_even_with_fresh_candidate(evidence: Record) -> N
     [
         ("blocks.1.finalized", False),
         ("blocks.1.finalized", 1),
-        ("custody.approval.executed", True),
-        ("custody.execution.result", "Err"),
+        ("windows.1.candidate_row.submission.success", False),
+        ("windows.1.candidate_row.targets.0.weight", 65536),
+        ("windows.1.candidate_row.targets.0.weight", "65535"),
+        ("windows.1.candidate_row.targets.0.uid", 65536),
         ("drain.pending_pre_revoke_reveals", 1),
-        ("windows.1.gross_credit_alpha_rao", "20"),
+        ("windows.1.alpha_receipt.gross_credit_alpha_rao", "20"),
     ],
 )
-def test_requires_strict_success_observations(
+def test_rejects_invalid_wire_values(
     evidence: Record, path: str, value: JsonValue
 ) -> None:
     _replace(evidence, path, value)
 
     with pytest.raises(ValidationError):
-        Manifest.model_validate_json(json.dumps(evidence))
+        _parse(evidence)

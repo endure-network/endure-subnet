@@ -6,7 +6,6 @@ import argparse
 import json
 import sys
 from collections.abc import Mapping
-from hashlib import blake2b
 from pathlib import Path
 from typing import Annotated, Final, Literal
 
@@ -19,37 +18,74 @@ from pydantic import (
     StringConstraints,
     ValidationError,
 )
+from scalecodec.utils.ss58 import ss58_encode
 
-type U64 = Annotated[int, Field(ge=0, le=2**64 - 1)]
-type PositiveRao = Annotated[int, Field(ge=1, le=2**64 - 1)]
-type U32 = Annotated[int, Field(ge=0, le=2**32 - 1)]
-type U16 = Annotated[int, Field(ge=0, le=2**16 - 1)]
-type Hex32 = Annotated[str, Field(pattern=r"^0x[0-9a-f]{64}$")]
-type Label = Annotated[str, StringConstraints(min_length=1, strip_whitespace=True)]
-type Split = tuple[U16, U16, U16]
-type Phase = Literal["baseline", "route_9800", "route_8000", "post_drain"]
+from endure.protocol.consensus_policy import MAINNET_GENESIS_HASH, TESTNET_GENESIS_HASH
+from endure.protocol.version_contract import CURRENT_VERSION_DIGEST, CURRENT_VERSION_KEY
+from endure.protocol.weight_intent import (
+    WeightIntentPayload,
+    canonical_weight_intent_hash,
+)
+from endure.runtime.treasury_release import TREASURY_TESTNET_NETUID
 
+BPS: Final = 10_000
+MAX_WEIGHT: Final = 65_535
+REHEARSAL_KEY: Final = 2046
+ZERO_HASH: Final = "0x" + "00" * 32
 CAVEAT: Final = (
-    "Operator-captured evidence only; not RPC/finality attestation, "
+    "Operator-captured evidence only; not RPC/finality or artifact attestation, "
     "proof of evidence completeness, or proof of payout causality."
 )
-BPS: Final = 10_000
-THRESHOLD: Final = 2
-SIGNER_COUNT: Final = 3
+
+type U64 = Annotated[int, Field(ge=0, le=2**64 - 1)]
+type U32 = Annotated[int, Field(ge=0, le=2**32 - 1)]
+type U16 = Annotated[int, Field(ge=0, le=MAX_WEIGHT)]
+type Hex32 = Annotated[str, Field(pattern=r"^0x[0-9a-f]{64}$")]
+type GitSHA = Annotated[str, Field(pattern=r"^[0-9a-f]{40}$")]
+type ContentRevision = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+type ImageDigest = Annotated[str, Field(pattern=r"^sha256:[0-9a-f]{64}$")]
+type Label = Annotated[str, StringConstraints(min_length=1, strip_whitespace=True)]
+type Split = tuple[U16, U16, U16]
+type Buckets = tuple[int, int, int]
+type Phase = Literal["baseline", "route_9800", "route_8000", "post_drain"]
+type Mode = Literal["direct", "cr4"]
+SPLITS: Final[Mapping[Phase, Split]] = {
+    "baseline": (200, 9800, 0),
+    "route_9800": (200, 0, 9800),
+    "route_8000": (200, 1800, 8000),
+    "post_drain": (200, 9800, 0),
+}
+
+
+class EvidenceError(ValueError):
+    """The captured facts fail a cross-field rehearsal invariant."""
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise EvidenceError(message)
 
 
 def _strict_bool(value: JsonValue) -> bool:
-    if not isinstance(value, bool):
-        raise EvidenceError("expected a JSON boolean")
-    return value
+    if isinstance(value, bool):
+        return value
+    raise EvidenceError("expected a JSON boolean")
 
 
 type ObservedTrue = Annotated[Literal[True], BeforeValidator(_strict_bool)]
-type ObservedFalse = Annotated[Literal[False], BeforeValidator(_strict_bool)]
 
 
 class Evidence(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+
+class Expected(Evidence):
+    source_sha: GitSHA
+    image_digest: ImageDigest
+    content_revision: ContentRevision
+    treasury_hotkey: Hex32
+    custody_owner: Hex32
+    local_genesis: Hex32 | None = None
 
 
 class Chain(Evidence):
@@ -67,8 +103,15 @@ class Block(Evidence):
     finalized: ObservedTrue
 
 
-class Build(Evidence):
-    digest: Hex32
+class Candidate(Evidence):
+    """Observed process-start identity, from the running container and contract."""
+
+    process_instance: Label
+    hotkey: Hex32
+    source_revision: GitSHA
+    image_digest: ImageDigest
+    content_revision: ContentRevision
+    protocol_digest: Hex32
     version_key: U64
 
 
@@ -79,11 +122,23 @@ class Position(Evidence):
 
 
 class AlphaSample(Evidence):
-    """Position balance and registered hotkey owner read at a window endpoint."""
-
+    block: U32
     position: Position
     registered_coldkey: Hex32
     balance_alpha_rao: U64
+
+
+class AlphaReceipt(Evidence):
+    """Gross position credit from the finalized epoch payout trace, even if zero."""
+
+    block: U32
+    position: Position
+    gross_credit_alpha_rao: U64
+
+
+class Registration(Evidence):
+    uid: U16
+    hotkey: Hex32
 
 
 class Policy(Evidence):
@@ -91,6 +146,7 @@ class Policy(Evidence):
 
     block: U32
     channel: Literal["absent", "active", "revoke"]
+    owner: Registration
     owner_coldkey: Hex32
     reserve_payer: Hex32 | None
     legacy_burn_bps: Annotated[int, Field(ge=0, le=BPS)]
@@ -98,202 +154,115 @@ class Policy(Evidence):
     recipient: Position | None
 
 
-class VoterRow(Evidence):
-    """One active epoch input; version from the originating submission, not /health."""
-
-    hotkey: Hex32
+class Target(Evidence):
     uid: U16
-    build: Build
-    submitted_block: U32
+    weight: U16
+
+
+class VoterRow(Registration):
+    """Optional outside observation; no candidate policy or timing implications."""
+
+    targets: tuple[Target, ...] | None = None
+    last_update_block: U32 | None = None
+    version_key: U64 | None = None
+    raw_stake: U64 | None = None
+    effective_stake: U64 | None = None
+
+
+class Reveal(Evidence):
+    """Normalized finalized TimelockedWeightsRevealed event."""
+
+    block: U32
+    event_index: U32
+    hotkey: Hex32
+    netuid: U16
+
+
+class Submission(Evidence):
+    mode: Mode
+    block: U32
+    extrinsic_index: U32
+    extrinsic_hash: Hex32
+    hotkey: Hex32
+    netuid: U16
+    version_key: U64
+    success: ObservedTrue
+    reveal: Reveal | None = None
+
+
+class CandidateRow(Registration):
+    """Finalized epoch row and its confirmed intent and originating submission."""
+
+    process_instance: Label
+    intent_hash: Annotated[str, Field(pattern=rf"^{REHEARSAL_KEY}:[0-9a-f]{{64}}$")]
+    submission: Submission
+    observed_block: U32
     applied_block: U32
-    raw_stake: PositiveRao
-    effective_stake: U64
-    encoded_buckets_u16: tuple[U32, U32, U32]
+    targets: tuple[Target, ...]
+    raw_stake: Annotated[int, Field(gt=0, le=2**64 - 1)]
+    effective_stake: Annotated[int, Field(gt=0, le=2**64 - 1)]
     treasury_pre_clip: U64
     treasury_post_clip: U64
 
 
 class Window(Evidence):
-    """One isolated epoch and its settled payouts, bounded by pinned balance reads."""
-
     phase: Phase
     policy: Policy
-    process_instance: Label
     start_block: U32
     epoch_block: U32
     end_block: U32
     registered_uid_count: Annotated[int, Field(ge=1, le=2**16)]
+    registrations: tuple[Registration, ...]
+    treasury_uid: U16
     applied_split_bps: Split
-    rows: tuple[VoterRow, ...]
+    candidate_row: CandidateRow
+    outside_rows: tuple[VoterRow, ...] = ()
     before: AlphaSample
     after: AlphaSample
-    gross_credit_alpha_rao: U64
+    alpha_receipt: AlphaReceipt
+
+
+class Revoke(Evidence):
+    policy: Policy
+    event_index: U32
 
 
 class Drain(Evidence):
-    """Last old reveal (if any), then a finalized rollover with no queued old reveals."""
+    """Finalized rollover with no outstanding pre-revoke candidate reveals."""
 
     last_pre_revoke_reveal_block: U32 | None
     rollover_block: U32
     pending_pre_revoke_reveals: Annotated[int, Field(ge=0, le=0)]
 
 
-class Timepoint(Evidence):
-    block: U32
-    index: U32
-
-
-class MultisigEvent(Evidence):
-    at: Timepoint
-    account: Hex32
-    signer: Hex32
-    call_hash: Hex32
-
-
-class Approval(MultisigEvent):
-    """NewMultisig and end-of-block Multisigs storage for that account/call."""
-
-    pending_when: Timepoint
-    pending_call_hash: Hex32
-    pending_approvals: tuple[Hex32]
-    executed: ObservedFalse
-    source_balance_alpha_rao: U64
-    destination_balance_alpha_rao: U64
-
-
-class Execution(MultisigEvent):
-    """MultisigExecuted and end-of-block absence of that pending entry."""
-
-    approval_timepoint: Timepoint
-    result: Literal["Ok"]
-    pending_cleared: ObservedTrue
-
-
-class Transfer(Evidence):
-    """Normalized StakeTransferred and exact-position balances at execution."""
-
-    at: Timepoint
-    source: Hex32
-    destination: Hex32
-    hotkey: Hex32
-    origin_netuid: U16
-    destination_netuid: U16
-    source_before_alpha_rao: U64
-    source_after_alpha_rao: U64
-    destination_before_alpha_rao: U64
-    destination_after_alpha_rao: U64
-
-
-class Custody(Evidence):
-    signers: tuple[Hex32, Hex32, Hex32]
-    destination: Hex32
-    amount_alpha_rao: PositiveRao
-    max_amount_alpha_rao: PositiveRao
-    call_scale_hex: Annotated[str, Field(pattern=r"^0x(?:[0-9a-f]{2})+$")]
-    approval: Approval
-    execution: Execution
-    transfer: Transfer
-
-
 class Manifest(Evidence):
-    schema_version: Annotated[int, Field(ge=1, le=1)]
+    schema_version: Annotated[int, Field(ge=2, le=2)]
     chain: Chain
     blocks: tuple[Block, ...]
-    candidate_build: Build
-    legacy_build: Build
-    candidate_hotkey: Hex32
+    candidate: Candidate
     position: Position
     windows: tuple[Window, Window, Window, Window]
-    revoke: Policy
+    revoke: Revoke
     drain: Drain
-    custody: Custody
 
 
-class EvidenceError(ValueError):
-    """The captured facts fail a cross-field rehearsal invariant."""
+class WindowReport(Evidence):
+    phase: Phase
+    candidate_row: CandidateRow
+    encoded_buckets: Buckets
+    alpha_receipt: AlphaReceipt
+    outside_observed_buckets: tuple[Buckets | None, ...]
 
 
-def require(condition: bool, message: str) -> None:
-    if not condition:
-        raise EvidenceError(message)
-
-
-def _blake256(payload: bytes) -> str:
-    return "0x" + blake2b(payload, digest_size=32).hexdigest()
-
-
-def _check_custody(manifest: Manifest) -> None:
-    custody = manifest.custody
-    signers = sorted(bytes.fromhex(value[2:]) for value in custody.signers)
-    require(len(set(signers)) == SIGNER_COUNT, "custody: duplicate configured signer")
-    # SCALE compact Vec length: three elements fit in the one-byte mode (3 << 2).
-    payload = b"modlpy/utilisuba" + bytes([SIGNER_COUNT << 2]) + b"".join(signers)
-    account = _blake256(payload + THRESHOLD.to_bytes(2, "little"))
-    require(account == manifest.position.coldkey, "custody: derived account mismatch")
-
-    first, second = custody.approval, custody.execution
-    call_hash = _blake256(bytes.fromhex(custody.call_scale_hex[2:]))
-    for event in (first, second):
-        require(event.account == account, "custody: wrong multisig event account")
-        require(event.call_hash == call_hash, "custody: call hash mismatch")
-        require(event.signer in custody.signers, "custody: signer is not a member")
-    require(first.signer != second.signer, "custody: execution reused first signer")
-    require(first.pending_call_hash == call_hash, "custody: pending call hash mismatch")
-    require(
-        first.pending_approvals == (first.signer,), "custody: wrong pending approver"
-    )
-    require(
-        first.pending_when == first.at == second.approval_timepoint,
-        "custody: approval timepoint mismatch",
-    )
-    require(
-        custody.amount_alpha_rao <= custody.max_amount_alpha_rao,
-        "custody: exceeds spend cap",
-    )
-    require(custody.destination != account, "custody: self-transfer is not a debit")
-    transfer = custody.transfer
-    position = manifest.position
-    require(
-        (
-            transfer.at,
-            transfer.source,
-            transfer.destination,
-            transfer.hotkey,
-            transfer.origin_netuid,
-            transfer.destination_netuid,
-        )
-        == (
-            second.at,
-            account,
-            custody.destination,
-            position.hotkey,
-            position.netuid,
-            position.netuid,
-        ),
-        "custody: transfer receipt does not match execution or owned position",
-    )
-    require(
-        (first.source_balance_alpha_rao, first.destination_balance_alpha_rao)
-        == (transfer.source_before_alpha_rao, transfer.destination_before_alpha_rao),
-        "custody: stake changed before execution",
-    )
-    debited = transfer.source_before_alpha_rao - transfer.source_after_alpha_rao
-    credited = (
-        transfer.destination_after_alpha_rao - transfer.destination_before_alpha_rao
-    )
-    # Stake is held as shares. Allow one rao of position readback rounding.
-    require(
-        debited > 0
-        and credited > 0
-        and abs(debited - custody.amount_alpha_rao) <= 1
-        and abs(credited - custody.amount_alpha_rao) <= 1,
-        "custody: Alpha stake debit or credit does not match the authorized amount",
-    )
+class Report(Evidence):
+    records_testnet_cr4: bool
+    candidate: Candidate
+    windows: tuple[WindowReport, ...]
 
 
 def _pins(manifest: Manifest) -> set[int]:
     heights: set[int] = set()
-    hashes = {manifest.chain.genesis_hash, "0x" + "00" * 32}
+    hashes = {manifest.chain.genesis_hash, ZERO_HASH}
     previous = 0
     for block in manifest.blocks:
         require(
@@ -314,324 +283,337 @@ def _pins(manifest: Manifest) -> set[int]:
     return heights
 
 
-def _check_policy(policy: Policy, manifest: Manifest) -> None:
-    channel, payer = policy.channel, policy.reserve_payer
+def _check_policy(
+    policy: Policy, position: Position, routed_split: Split | None
+) -> None:
     require(
-        policy.owner_coldkey != manifest.position.coldkey,
+        policy.owner_coldkey != position.coldkey,
         "policy: subnet owner is treasury custodian",
     )
+    require(policy.owner.hotkey != position.hotkey, "policy: owner is treasury hotkey")
+    payer = None if policy.channel == "absent" else policy.owner_coldkey
+    require(policy.reserve_payer == payer, "policy: reserve payer mismatch")
     require(
-        payer == (None if channel == "absent" else policy.owner_coldkey),
-        "policy: reserve payer mismatch",
-    )
-    split = policy.routed_split_bps
-    require(
-        (split is not None) == (channel == "active"),
-        "policy: routed split requires active record",
+        policy.legacy_burn_bps == SPLITS["baseline"][1],
+        "policy: wrong legacy burn commitment",
     )
     require(
-        policy.recipient == (manifest.position if split else None),
+        policy.routed_split_bps == routed_split, "policy: wrong finalized policy split"
+    )
+    require(
+        policy.recipient == (position if routed_split else None),
         "policy: recipient mismatch",
     )
 
 
-class StakeTotals(Evidence):
-    raw: int
-    effective: int
-
-
-class WindowReport(Evidence):
-    phase: Phase
-    candidate: StakeTotals
-    legacy: StakeTotals
-    candidate_raw_share: tuple[int, int]
-    candidate_effective_share: tuple[int, int]
-    gross_credit_alpha_rao: int
-    clipped_rows: tuple[VoterRow, ...]
-
-
-def _check_rows(
-    window: Window, manifest: Manifest, fresh_after: int
-) -> Mapping[str, StakeTotals]:
-    builds = {
-        manifest.candidate_build.digest: manifest.candidate_build,
-        manifest.legacy_build.digest: manifest.legacy_build,
-    }
-    groups: dict[str, list[VoterRow]] = {digest: [] for digest in builds}
-    hotkeys: set[str] = set()
-    uids: set[int] = set()
-    for row in window.rows:
-        require(
-            row.hotkey not in hotkeys and row.uid not in uids,
-            f"{window.phase}: duplicate voter",
-        )
-        hotkeys.add(row.hotkey)
-        uids.add(row.uid)
-        require(
-            row.build == builds.get(row.build.digest),
-            f"{window.phase}: unknown row build/version",
-        )
-        require(
-            fresh_after
-            < row.submitted_block
-            <= row.applied_block
-            <= window.start_block,
-            f"{window.phase}: stale or out-of-window voter row",
-        )
-        require(
-            row.treasury_post_clip <= row.treasury_pre_clip,
-            f"{window.phase}: invalid clipping evidence",
-        )
-        buckets = row.encoded_buckets_u16
-        require(any(buckets), f"{window.phase}: empty active voter row")
-        require(
-            row.uid < window.registered_uid_count,
-            f"{window.phase}: voter UID out of range",
-        )
-        if row.build == manifest.legacy_build or window.policy.channel != "active":
-            require(
-                buckets[2] == 0 and row.treasury_pre_clip == 0,
-                f"{window.phase}: legacy row has treasury weight",
-            )
-        if row.hotkey == manifest.candidate_hotkey:
-            require(
-                row.build == manifest.candidate_build,
-                f"{window.phase}: wrong candidate build",
-            )
-            require(
-                tuple(map(bool, buckets)) == tuple(map(bool, window.applied_split_bps)),
-                f"{window.phase}: candidate row does not reflect prepared buckets",
-            )
-            if window.policy.channel == "active":
-                total = sum(buckets)
-                require(
-                    all(
-                        2 * abs(BPS * units - target * total)
-                        <= BPS * (window.registered_uid_count + 1)
-                        for units, target in zip(
-                            buckets, window.applied_split_bps, strict=True
-                        )
-                    ),
-                    f"{window.phase}: encoded split exceeds u16 rounding tolerance",
-                )
-        groups[row.build.digest].append(row)
-    require(
-        manifest.candidate_hotkey in hotkeys,
-        f"{window.phase}: rehearsal candidate row missing",
-    )
-    require(
-        all(groups.values()),
-        f"{window.phase}: both voting stake cohorts must be observed",
-    )
-    return {
-        build: StakeTotals(
-            raw=sum(row.raw_stake for row in rows),
-            effective=sum(row.effective_stake for row in rows),
-        )
-        for build, rows in groups.items()
-    }
-
-
-def _check_window(window: Window, manifest: Manifest, fresh_after: int) -> WindowReport:
-    _check_policy(window.policy, manifest)
-    burn = window.policy.legacy_burn_bps
-    expected = {"route_9800": (200, 0, 9800), "route_8000": (200, 1800, 8000)}.get(
-        window.phase
-    )
-    require(
-        window.policy.routed_split_bps == expected,
-        f"{window.phase}: wrong finalized policy split",
-    )
-    require(
-        window.applied_split_bps == (expected or (BPS - burn, burn, 0)),
-        f"{window.phase}: wrong prepared split",
-    )
-    for sample in (window.before, window.after):
-        require(
-            sample.position == manifest.position
-            and sample.registered_coldkey == manifest.position.coldkey,
-            f"{window.phase}: wrong owned Alpha position",
-        )
-    credit = window.gross_credit_alpha_rao
-    require(
-        window.after.balance_alpha_rao - window.before.balance_alpha_rao == credit,
-        f"{window.phase}: Alpha credit does not reconcile with position balances",
-    )
-    if expected is not None:
-        require(credit > 0, f"{window.phase}: missing positive Alpha credit")
-    if window.phase in ("baseline", "post_drain"):
-        require(
-            credit == 0,
-            f"{window.phase}: unexpected Alpha credit outside active routing",
-        )
-    if credit > 0:
-        require(
-            any(row.treasury_post_clip > 0 for row in window.rows),
-            f"{window.phase}: no surviving treasury weight to explain credit",
-        )
-
-    totals = _check_rows(window, manifest, fresh_after)
-    candidate, legacy = (
-        totals[manifest.candidate_build.digest],
-        totals[manifest.legacy_build.digest],
-    )
-    effective = candidate.effective + legacy.effective
-    require(
-        candidate.effective > 0 and legacy.effective > 0,
-        f"{window.phase}: both cohorts need effective active voting stake",
-    )
-    return WindowReport(
-        phase=window.phase,
-        candidate=candidate,
-        legacy=legacy,
-        candidate_raw_share=(candidate.raw, candidate.raw + legacy.raw),
-        candidate_effective_share=(candidate.effective, effective),
-        gross_credit_alpha_rao=credit,
-        clipped_rows=tuple(
-            row for row in window.rows if row.treasury_post_clip < row.treasury_pre_clip
-        ),
-    )
-
-
-def verify(manifest: Manifest) -> tuple[WindowReport, ...]:
-    """Check invariants and return exact stake shares as [numerator, denominator]."""
+def _check_timeline(manifest: Manifest) -> None:
     baseline, first, second, post = manifest.windows
-    require(
-        tuple(w.phase for w in manifest.windows)
-        == ("baseline", "route_9800", "route_8000", "post_drain"),
-        "expected baseline, route_9800, route_8000, revoke, post_drain in order",
-    )
-    require(
-        (
-            baseline.policy.channel,
-            first.policy.channel,
-            second.policy.channel,
-            manifest.revoke.channel,
-            post.policy.channel,
-        )
-        == ("absent", "active", "active", "revoke", "revoke"),
-        "wrong channel state for rehearsal phase",
-    )
-    require(
-        manifest.candidate_build.digest != manifest.legacy_build.digest,
-        "candidate and legacy builds must differ",
-    )
-    require(manifest.position.netuid == manifest.chain.netuid, "position: wrong netuid")
-    require(
-        manifest.position.hotkey != manifest.position.coldkey,
-        "position: hotkey equals custodian",
-    )
-    require(
-        len({w.process_instance for w in manifest.windows}) == 1,
-        "candidate process restarted",
-    )
-    _check_policy(manifest.revoke, manifest)
-    require(
-        all(
-            (w.policy.owner_coldkey, w.policy.legacy_burn_bps)
-            == (manifest.revoke.owner_coldkey, manifest.revoke.legacy_burn_bps)
-            for w in manifest.windows
-        ),
-        "subnet owner or legacy burn commitment changed",
-    )
-    pins = _pins(manifest)
-    _check_timeline(manifest, pins)
-    _check_custody(manifest)
-    drain_floor = manifest.drain.last_pre_revoke_reveal_block or manifest.revoke.block
-    return tuple(
-        _check_window(w, manifest, w.policy.block) for w in (baseline, first, second)
-    ) + (_check_window(post, manifest, drain_floor),)
-
-
-def _check_timeline(manifest: Manifest, pins: set[int]) -> None:
-    baseline, first, second, post = manifest.windows
-    reveal = manifest.drain.last_pre_revoke_reveal_block
+    revoke = manifest.revoke.policy.block
+    drain = manifest.drain
     order = [
-        baseline.policy.block,
-        baseline.start_block,
-        baseline.epoch_block,
-        baseline.end_block,
-        first.policy.block,
-        first.start_block,
-        first.epoch_block,
-        first.end_block,
-        second.policy.block,
-        second.start_block,
-        second.epoch_block,
-        second.end_block,
-        manifest.revoke.block,
-        *(() if reveal is None else (reveal,)),
-        manifest.drain.rollover_block,
-        post.policy.block,
+        *(
+            block
+            for w in (baseline, first, second)
+            for block in (w.policy.block, w.start_block, w.epoch_block, w.end_block)
+        ),
+        revoke,
+        *(
+            (drain.last_pre_revoke_reveal_block,)
+            if drain.last_pre_revoke_reveal_block is not None
+            else ()
+        ),
+        drain.rollover_block,
         post.start_block,
         post.epoch_block,
         post.end_block,
-        manifest.custody.approval.at.block,
-        manifest.custody.execution.at.block,
     ]
     require(
         all(a < b for a, b in zip(order, order[1:], strict=False)),
-        "phase, reveal drain, epoch or custody anchors out of order",
-    )
-    referenced = set(order)
-    for window in manifest.windows:
-        for row in window.rows:
-            referenced.update((row.submitted_block, row.applied_block))
-    require(
-        referenced <= pins, f"missing finalized block pins: {sorted(referenced - pins)}"
+        "phase, revoke, drain or epoch anchors out of order",
     )
     require(
-        all(row.applied_block <= manifest.drain.rollover_block for row in post.rows),
-        "post_drain: legacy rows were not active at rollover",
+        drain.rollover_block <= post.policy.block < post.start_block,
+        "post_drain: policy read must follow drain and precede the window",
+    )
+    referenced = {*order, post.policy.block}
+    for w in manifest.windows:
+        row = w.candidate_row
+        referenced.update((row.submission.block, row.applied_block))
+        if row.submission.reveal is not None:
+            referenced.add(row.submission.reveal.block)
+    missing = referenced - _pins(manifest)
+    require(not missing, f"missing finalized block pins: {sorted(missing)}")
+
+
+def _buckets(
+    targets: tuple[Target, ...], window: Window, registry: Mapping[int, str]
+) -> Buckets:
+    by_uid = {t.uid: t.weight for t in targets}
+    require(len(by_uid) == len(targets), f"{window.phase}: duplicate target UID")
+    require(
+        by_uid.keys() <= registry.keys(),
+        f"{window.phase}: target UID missing from registrations",
+    )
+    burn = by_uid.get(window.policy.owner.uid, 0)
+    treasury = by_uid.get(window.treasury_uid, 0)
+    return sum(by_uid.values()) - burn - treasury, burn, treasury
+
+
+def _check_receipt(window: Window, manifest: Manifest) -> None:
+    row = window.candidate_row
+    submission = row.submission
+    candidate = manifest.candidate
+    require(
+        row.hotkey == candidate.hotkey
+        and row.process_instance == candidate.process_instance,
+        f"{window.phase}: wrong candidate hotkey or process instance",
+    )
+    require(
+        (submission.hotkey, submission.netuid, submission.version_key)
+        == (row.hotkey, manifest.chain.netuid, candidate.version_key),
+        f"{window.phase}: submission identity mismatch",
+    )
+    fresh_after = window.policy.block
+    if window.phase == "post_drain":
+        fresh_after = (
+            manifest.drain.last_pre_revoke_reveal_block or manifest.revoke.policy.block
+        )
+        require(
+            row.applied_block <= manifest.drain.rollover_block,
+            "post_drain: candidate replacement not active at rollover",
+        )
+    require(
+        fresh_after < submission.block <= row.applied_block <= window.start_block
+        and row.observed_block == window.epoch_block,
+        f"{window.phase}: stale or out-of-window candidate row",
+    )
+    require(
+        submission.extrinsic_hash != ZERO_HASH,
+        f"{window.phase}: invalid submission hash",
+    )
+    reveal = submission.reveal
+    if submission.mode == "cr4":
+        require(
+            reveal is not None
+            and (reveal.block, reveal.hotkey, reveal.netuid)
+            == (row.applied_block, row.hotkey, submission.netuid)
+            and submission.block < row.applied_block,
+            f"{window.phase}: missing or mismatched finalized CR4 reveal",
+        )
+    else:
+        require(
+            reveal is None and submission.block == row.applied_block,
+            f"{window.phase}: direct submission must install the row without a reveal",
+        )
+
+
+def _check_window(window: Window, manifest: Manifest) -> WindowReport:
+    phase, row = window.phase, window.candidate_row
+    split = SPLITS[phase]
+    active = split[2] > 0
+    _check_policy(window.policy, manifest.position, split if active else None)
+    require(window.applied_split_bps == split, f"{phase}: wrong prepared split")
+
+    registry = {r.uid: r.hotkey for r in window.registrations}
+    require(
+        len(registry) == len(window.registrations) == len(set(registry.values())),
+        f"{phase}: duplicate registration UID or hotkey",
+    )
+    require(
+        all(uid < window.registered_uid_count for uid in registry),
+        f"{phase}: registration UID out of range",
+    )
+    owner = window.policy.owner
+    require(
+        registry.get(owner.uid) == owner.hotkey
+        and registry.get(window.treasury_uid) == manifest.position.hotkey,
+        f"{phase}: owner or treasury UID/hotkey mismatch",
+    )
+    voters = (row, *window.outside_rows)
+    require(
+        len({v.uid for v in voters}) == len(voters)
+        and all(registry.get(v.uid) == v.hotkey for v in voters),
+        f"{phase}: duplicate or unregistered voter",
+    )
+
+    buckets = _buckets(row.targets, window, registry)
+    require(
+        max((t.weight for t in row.targets), default=0) == MAX_WEIGHT,
+        f"{phase}: candidate row is not max-scaled to 65535",
+    )
+    require(
+        tuple(map(bool, buckets)) == tuple(map(bool, split)),
+        f"{phase}: candidate row does not reflect prepared buckets",
+    )
+    total = sum(buckets)
+    require(
+        all(
+            2 * abs(BPS * units - target * total)
+            <= BPS * (window.registered_uid_count + 1)
+            for units, target in zip(buckets, split, strict=True)
+        ),
+        f"{phase}: encoded split exceeds u16 rounding tolerance",
+    )
+    _check_receipt(window, manifest)
+    intent = WeightIntentPayload(
+        protocol_version_key=row.submission.version_key,
+        chain_identity=manifest.chain.genesis_hash,
+        netuid=row.submission.netuid,
+        validator_uid=row.uid,
+        validator_hotkey=ss58_encode(row.hotkey[2:], 42),
+        targets=tuple(
+            (t.uid, ss58_encode(registry[t.uid][2:], 42), t.weight) for t in row.targets
+        ),
+    )
+    require(
+        row.intent_hash == canonical_weight_intent_hash(intent),
+        f"{phase}: finalized row does not match the confirmed intent hash",
+    )
+
+    for sample, block in (
+        (window.before, window.start_block),
+        (window.after, window.end_block),
+    ):
+        require(
+            sample.block == block
+            and sample.position == manifest.position
+            and sample.registered_coldkey == manifest.position.coldkey,
+            f"{phase}: wrong owned Alpha position or endpoint block",
+        )
+    receipt = window.alpha_receipt
+    require(
+        receipt.block == window.epoch_block and receipt.position == manifest.position,
+        f"{phase}: wrong Alpha receipt position or epoch block",
+    )
+    credit = receipt.gross_credit_alpha_rao
+    require(
+        window.after.balance_alpha_rao - window.before.balance_alpha_rao == credit,
+        f"{phase}: Alpha credit does not reconcile with position balances",
+    )
+    require((credit > 0) == active, f"{phase}: wrong Alpha credit for phase")
+    require(
+        (row.treasury_pre_clip > 0) == active
+        and row.treasury_post_clip <= row.treasury_pre_clip,
+        f"{phase}: invalid candidate clipping evidence",
+    )
+    require(
+        not active or row.treasury_post_clip > 0,
+        f"{phase}: no surviving candidate treasury weight",
+    )
+
+    return WindowReport(
+        phase=phase,
+        candidate_row=row,
+        encoded_buckets=buckets,
+        alpha_receipt=receipt,
+        outside_observed_buckets=tuple(
+            None if v.targets is None else _buckets(v.targets, window, registry)
+            for v in window.outside_rows
+        ),
+    )
+
+
+def verify(manifest: Manifest, expected: Expected) -> Report:
+    """Verify the captured evidence against independent release and position pins."""
+    chain, position, candidate = manifest.chain, manifest.position, manifest.candidate
+    require(
+        chain.genesis_hash not in (MAINNET_GENESIS_HASH, ZERO_HASH),
+        "mainnet or invalid genesis",
+    )
+    shared = expected.local_genesis is None
+    if shared:
+        require(
+            (chain.genesis_hash, chain.netuid)
+            == (TESTNET_GENESIS_HASH, TREASURY_TESTNET_NETUID),
+            "expected recognized public testnet genesis and netuid 504",
+        )
+    else:
+        require(
+            chain.genesis_hash == expected.local_genesis
+            and chain.genesis_hash != TESTNET_GENESIS_HASH,
+            "expected independently pinned isolated local genesis",
+        )
+    require(
+        position
+        == Position(
+            netuid=chain.netuid,
+            hotkey=expected.treasury_hotkey,
+            coldkey=expected.custody_owner,
+        ),
+        "position: not the designated treasury hotkey and custody owner",
+    )
+    require(
+        position.hotkey not in (position.coldkey, candidate.hotkey),
+        "position: treasury hotkey must be distinct from custodian and candidate",
+    )
+    require(
+        candidate.source_revision == expected.source_sha,
+        "candidate: source revision mismatch",
+    )
+    require(
+        candidate.image_digest == expected.image_digest,
+        "candidate: image digest mismatch",
+    )
+    require(
+        candidate.content_revision == expected.content_revision,
+        "candidate: content revision mismatch",
+    )
+    require(
+        candidate.version_key == CURRENT_VERSION_KEY == REHEARSAL_KEY
+        and candidate.protocol_digest == f"0x{CURRENT_VERSION_DIGEST}",
+        "candidate: wrong key-2046 protocol contract",
+    )
+
+    baseline, first, second, post = manifest.windows
+    require(
+        tuple(w.phase for w in manifest.windows) == tuple(SPLITS),
+        "expected baseline, route_9800, route_8000, post_drain in order",
+    )
+    revoke = manifest.revoke.policy
+    require(
+        baseline.policy.channel in ("absent", "revoke")
+        and (
+            first.policy.channel,
+            second.policy.channel,
+            revoke.channel,
+            post.policy.channel,
+        )
+        == ("active", "active", "revoke", "revoke"),
+        "wrong channel state for rehearsal phase or separate revoke",
+    )
+    _check_policy(revoke, position, None)
+    require(
+        all(
+            (w.policy.owner, w.policy.owner_coldkey)
+            == (revoke.owner, revoke.owner_coldkey)
+            for w in manifest.windows
+        ),
+        "subnet owner changed",
+    )
+    _check_timeline(manifest)
+    submissions = tuple(w.candidate_row.submission for w in manifest.windows)
+    require(
+        len({s.extrinsic_hash for s in submissions}) == len(submissions),
+        "reused submission hash",
+    )
+    return Report(
+        records_testnet_cr4=shared and all(s.mode == "cr4" for s in submissions),
+        candidate=candidate,
+        windows=tuple(_check_window(w, manifest) for w in manifest.windows),
     )
 
 
 COLLECTION: Final = """\
-Use lowercase 0x-prefixed 32-byte public AccountIds and hashes; no wallet files.
-Record one chain identity (genesis, runtime spec name/version and netuid). Pin
-every referenced height: capture its finalized block hash and check the RPC
-height lookup agrees. Keep the underlying RPC responses, event/weight traces,
-runtime metadata and process logs separately for review.
-
-Ordered windows: baseline (absent), route_9800 (200/0/9800), route_8000
-(200/1800/8000), then post_drain (revoked, legacy). Capture the finalized
-revoke separately before the drain. Keep the legacy commitment unchanged.
-For each policy pin, read channel 228, mechanism 0, under the current owner
-hotkey. Check decoded payload owner keys against the pinned owner keys and
-record the reserve payer and recipient if applicable (null if absent).
-
-Use the candidate's actual process-start identity and prepared allocation
-(earned/burn/treasury bps), tied to the submitted row, not a trailing /health
-sample. For each epoch collect ALL active voting rows with their UID/hotkey,
-artifact digest, submitted version key and finalized submission/application
-heights. For commit/reveal, use originating submission and actual row install
-heights respectively. Use integer raw/effective stake observations in a common
-scale per measure; effective means runtime epoch input after stake masks and
-transforms, not the output of weight clipping. Capture encoded row bucket
-totals (u16 weight units) and runtime pre/post treasury clipping values on the
-same integer scale. Record the registered UID count used for the encoding
-rounding bound, never as the stake denominator. Do not normalize missing
-telemetry to zero. A candidate minority is allowed; raw/effective shares are
-exact [numerator, denominator].
-
-After revoke, record the last reveal originating before revoke that landed
-after it (null if none); observe the queue empty and fresh legacy rows at a
-finalized rollover. Only then open the post-drain observation. Use one settled
-epoch per window, with row evidence already in place at its opening. Read the
-same owned (netuid, hotkey, coldkey) Alpha position at start/end; capture gross
-credits from the epoch payout trace. Isolate these windows from manual stake
-changes, auto-stake moves and spending so the balances reconcile. Zero net
-change alone is not proof of no credit.
-
-After the last window capture a small same-subnet Alpha stake transfer using an
-operator-approved amount/destination/cap. Capture the inner SCALE call bytes
-(not an extrinsic), NewMultisig and its pending timepoint/sole approval at the
-first finalized block with no execution or stake movement. At the second
-finalized block capture MultisigExecuted with inner Ok, the cleared pending
-entry, and the matching StakeTransferred in the same extrinsic. Decode the
-Alpha amount from the inner transfer_stake call and verify the same hotkey and
-origin/destination subnet. The event amount is TAO; use position balances to
-prove the Alpha debit and credit. See --schema for exact JSON fields.
+Use --schema for the v2 JSON fields. Keep the underlying finalized RPC records,
+epoch traces, confirmed intent records, and process/container evidence for review.
+Use lowercase 0x-prefixed public AccountIds and chain hashes. Capture candidate
+Weights/LastUpdate and the UID/hotkey registrations at the measured epoch, not
+just prepared targets. Record the successful originating extrinsic and, for CR4,
+the matching reveal event at installation. Pin all candidate evidence heights.
+Capture gross Alpha payout traces (including zero) and position balance reads at
+each endpoint. A zero balance delta alone is not proof of no credit.
+Outside rows are optional observations; they do not establish compatibility.
+Direct weights and local evidence never qualify shared testnet.
 """
 
 
@@ -643,23 +625,51 @@ def main() -> int:
     )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument(
-        "manifest", nargs="?", type=Path, help="one JSON evidence manifest"
+        "manifest", nargs="?", type=Path, help="one v2 JSON evidence manifest"
     )
     mode.add_argument(
-        "--schema", action="store_true", help="print the v1 JSON Schema and exit"
+        "--schema", action="store_true", help="print the v2 JSON Schema and exit"
+    )
+    parser.add_argument(
+        "--expected-source-sha", help="approved full Git SHA (40 lowercase hex digits)"
+    )
+    parser.add_argument(
+        "--expected-image-digest", help="approved immutable image digest (sha256:…)"
+    )
+    parser.add_argument(
+        "--expected-content-revision",
+        help="digest from scripts.content_revision on the approved source",
+    )
+    parser.add_argument(
+        "--treasury-hotkey", help="designated treasury hotkey as a public AccountId"
+    )
+    parser.add_argument(
+        "--custody-owner", help="designated custody owner as a public AccountId"
+    )
+    parser.add_argument(
+        "--local-genesis",
+        help="independently pinned isolated local genesis; default is public testnet",
     )
     args = parser.parse_args()
     if args.schema:
         print(json.dumps(Manifest.model_json_schema(), indent=2))
         return 0
     try:
+        expected = Expected(
+            source_sha=args.expected_source_sha,
+            image_digest=args.expected_image_digest,
+            content_revision=args.expected_content_revision,
+            treasury_hotkey=args.treasury_hotkey,
+            custody_owner=args.custody_owner,
+            local_genesis=args.local_genesis,
+        )
         manifest = Manifest.model_validate_json(args.manifest.read_bytes())
-        report = verify(manifest)
+        report = verify(manifest, expected)
     except (OSError, ValidationError, EvidenceError) as exc:
         print(f"Evidence rejected: {exc}", file=sys.stderr)
         return 1
     print(CAVEAT)
-    print(json.dumps([window.model_dump(mode="json") for window in report], indent=2))
+    print(report.model_dump_json(indent=2))
     return 0
 
 
