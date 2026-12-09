@@ -315,6 +315,12 @@ def test_direct_evidence_is_consistent_but_not_qualified_for_shared_testnet(
     _replace(evidence, "windows.0.candidate_row.submission.reveal", None)
     _replace(evidence, "windows.0.candidate_row.applied_block", 2)
 
+    if not local:
+        with pytest.raises(
+            EvidenceError, match="public testnet qualification requires finalized CR4"
+        ):
+            verify(_parse(evidence), expected)
+        return
     report = verify(_parse(evidence), expected)
 
     assert not report.records_testnet_cr4
@@ -368,6 +374,16 @@ def test_rejects_wrong_chain_even_with_consistent_pins(
             "owner or treasury UID/hotkey mismatch",
         ),
         ("windows.2.registrations.5.uid", 6, "registration UID out of range"),
+        (
+            "windows.2.registered_uid_count",
+            65536,
+            "incomplete finalized registration snapshot",
+        ),
+        (
+            "windows.1.candidate_row.targets.1.uid",
+            1,
+            "active candidate row contains self-weight",
+        ),
         ("windows.2.candidate_row.targets.2.uid", 2, "duplicate target UID"),
         ("windows.2.candidate_row.targets.2.uid", 6, "target UID missing"),
         ("windows.1.candidate_row.targets.0.weight", 65534, "not max-scaled"),

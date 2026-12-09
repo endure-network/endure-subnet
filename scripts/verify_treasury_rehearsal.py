@@ -423,6 +423,10 @@ def _check_window(window: Window, manifest: Manifest) -> WindowReport:
         all(uid < window.registered_uid_count for uid in registry),
         f"{phase}: registration UID out of range",
     )
+    require(
+        len(registry) == window.registered_uid_count,
+        f"{phase}: incomplete finalized registration snapshot",
+    )
     owner = window.policy.owner
     require(
         registry.get(owner.uid) == owner.hotkey
@@ -436,6 +440,10 @@ def _check_window(window: Window, manifest: Manifest) -> WindowReport:
         f"{phase}: duplicate or unregistered voter",
     )
 
+    require(
+        not active or not any(t.uid == row.uid and t.weight for t in row.targets),
+        f"{phase}: active candidate row contains self-weight",
+    )
     buckets = _buckets(row.targets, window, registry)
     require(
         max((t.weight for t in row.targets), default=0) == MAX_WEIGHT,
@@ -448,8 +456,7 @@ def _check_window(window: Window, manifest: Manifest) -> WindowReport:
     total = sum(buckets)
     require(
         all(
-            2 * abs(BPS * units - target * total)
-            <= BPS * (window.registered_uid_count + 1)
+            2 * abs(BPS * units - target * total) <= BPS * (len(registry) + 1)
             for units, target in zip(buckets, split, strict=True)
         ),
         f"{phase}: encoded split exceeds u16 rounding tolerance",
@@ -596,10 +603,15 @@ def verify(manifest: Manifest, expected: Expected) -> Report:
         len({s.extrinsic_hash for s in submissions}) == len(submissions),
         "reused submission hash",
     )
+    windows = tuple(_check_window(w, manifest) for w in manifest.windows)
+    require(
+        not shared or all(s.mode == "cr4" for s in submissions),
+        "public testnet qualification requires finalized CR4 in every window",
+    )
     return Report(
-        records_testnet_cr4=shared and all(s.mode == "cr4" for s in submissions),
+        records_testnet_cr4=shared,
         candidate=candidate,
-        windows=tuple(_check_window(w, manifest) for w in manifest.windows),
+        windows=windows,
     )
 
 
@@ -607,13 +619,14 @@ COLLECTION: Final = """\
 Use --schema for the v2 JSON fields. Keep the underlying finalized RPC records,
 epoch traces, confirmed intent records, and process/container evidence for review.
 Use lowercase 0x-prefixed public AccountIds and chain hashes. Capture candidate
-Weights/LastUpdate and the UID/hotkey registrations at the measured epoch, not
+Weights/LastUpdate and the complete UID/hotkey snapshot at the measured epoch, not
 just prepared targets. Record the successful originating extrinsic and, for CR4,
 the matching reveal event at installation. Pin all candidate evidence heights.
 Capture gross Alpha payout traces (including zero) and position balance reads at
 each endpoint. A zero balance delta alone is not proof of no credit.
 Outside rows are optional observations; they do not establish compatibility.
-Direct weights and local evidence never qualify shared testnet.
+Public testnet verification requires CR4 in every window. Use --local-genesis
+only for an isolated chain: a pass there is local validation, not qualification.
 """
 
 
