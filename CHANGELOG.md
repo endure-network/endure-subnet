@@ -4,6 +4,8 @@
 
 - Protocol key `2046` adds owner-authorized treasury routing on testnet `504`
   and mainnet SN30, with legacy voting until the owner activates it.
+- A treasury recipient stays eligible with a permit from outside stake and loses
+  it once it sets or commits weights; its pay auto-stakes to the owner validator.
 
 ## v0.1.4 — archive resilience and horizon-maturity blend
 

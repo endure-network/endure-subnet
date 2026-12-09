@@ -38,6 +38,11 @@ class TreasuryReplayChain(ReplayChain):
         self.channel_supported = True
         self.stale_hash = False
         self.before_finality: Callable[[], None] | None = None
+        # Finalized weight history of the treasury UID, one entry per
+        # mechanism: registered at block 900 and never voted.
+        self.registered_at = 900
+        self.histories = [never_voted(self.registered_at)]
+        self.missing_storage: str | None = None
 
     def update_text(self, earned: int, treasury: int) -> str:
         keys = f"{self.hotkeys[5]}:{self.coldkeys[5]}" if treasury else "-:-"
@@ -92,11 +97,10 @@ class TreasuryReplayChain(ReplayChain):
         self, module: str, name: str, params: list[int | str], block: int
     ) -> SimpleNamespace:
         self.reads.append((name, block))
-        assert (
-            module == "Commitments"
-            and block == self.finalized
-            and self.finalized_info is not None
-        )
+        assert block == self.finalized and self.finalized_info is not None
+        if module == "SubtensorModule":
+            return SimpleNamespace(value=self._history(name, params))
+        assert module == "Commitments"
         assert params == [
             self.netuid,
             self.finalized_info.owner_hotkey,
@@ -110,6 +114,52 @@ class TreasuryReplayChain(ReplayChain):
             return SimpleNamespace(value=self.record)
         assert name == "ChannelReservePayerOf"
         return SimpleNamespace(value=self.payer)
+
+    def query_map(
+        self, module: str, name: str, params: list[int | str], block: int
+    ) -> list[tuple[object, object]]:
+        self.reads.append((name, block))
+        assert (module, name) == ("SubtensorModule", "TimelockedWeightCommits")
+        assert block == self.finalized
+        if name == self.missing_storage:
+            raise StorageFunctionNotFound(f"runtime has no {name}")
+        return [(7, self._mechanism(params)[name])]
+
+    def _mechanism(self, params: list[int | str]) -> dict[str, object]:
+        index = params[0]
+        assert isinstance(index, int) and index % 4096 == self.netuid
+        return self.histories[index // 4096]
+
+    def _history(self, name: str, params: list[int | str]) -> object:
+        if name == self.missing_storage:
+            raise StorageFunctionNotFound(f"runtime has no {name}")
+        treasury = 5
+        match name, params:
+            case "MechanismCountCurrent", [self.netuid]:
+                return len(self.histories)
+            case "BlockAtRegistration", [self.netuid, uid]:
+                assert uid == treasury
+                return self.registered_at
+            case "LastUpdate", [_]:
+                vector = [0] * len(self.hotkeys)
+                vector[treasury] = self._mechanism(params)["LastUpdate"]
+                return vector
+            case "Weights", [_, uid]:
+                assert uid == treasury
+                return self._mechanism(params)["Weights"]
+            case "WeightCommits", [_, hotkey]:
+                assert hotkey == self.hotkeys[treasury]
+                return self._mechanism(params)["WeightCommits"]
+        raise AssertionError(f"unexpected finalized read {name} {params}")
+
+
+def never_voted(registered_at: int) -> dict[str, object]:
+    return {
+        "LastUpdate": registered_at,
+        "Weights": [],
+        "WeightCommits": None,
+        "TimelockedWeightCommits": [],
+    }
 
 
 def _start(
@@ -225,7 +275,7 @@ def test_invalid_or_rotated_records_choose_legacy_not_the_previous_treasury_sett
         chain.confirm_and_pace()
 
 
-@pytest.mark.parametrize("change", ["hotkey", "coldkey", "permit"])
+@pytest.mark.parametrize("change", ["hotkey", "coldkey"])
 def test_recipient_change_after_planning_refuses_the_prepared_vote(
     storage: Storage, mock_validator_config: bt.Config, enabled: None, change: str
 ) -> None:
@@ -237,10 +287,8 @@ def test_recipient_change_after_planning_refuses_the_prepared_vote(
     def rotate() -> None:
         if change == "hotkey":
             chain.hotkeys[5] = "new-hotkey"
-        elif change == "coldkey":
-            chain.coldkeys[5] = "new-coldkey"
         else:
-            chain.permits[5] = True
+            chain.coldkeys[5] = "new-coldkey"
 
     chain.before_prepare = rotate
 
@@ -252,6 +300,107 @@ def test_recipient_change_after_planning_refuses_the_prepared_vote(
         == "failed"
     )
     assert validator._emission_blocked_reason == "chain_snapshot_inconsistent"
+
+
+ROUTED_8000 = ((1, 2, 5, 176), (1456, 182, 65535, 14745), 2046)
+
+
+@pytest.mark.parametrize("when", ["finalized", "after_planning"])
+def test_outside_stake_permit_keeps_routing_while_the_recipient_never_voted(
+    storage: Storage, mock_validator_config: bt.Config, enabled: None, when: str
+) -> None:
+    chain = TreasuryReplayChain(storage)
+    record_resolved_scores(storage, chain)
+    validator = _start(chain, mock_validator_config)
+    if when == "finalized":
+        chain.permits[5] = True
+    chain.finalize(chain.update_text(200, 8000))
+    if when == "after_planning":
+
+        def outside_stake() -> None:
+            chain.permits[5] = True
+
+        chain.before_prepare = outside_stake
+
+    validator.set_weights()
+
+    assert chain.submissions == [ROUTED_8000]
+    assert validator._emission_allocation["config_status"] == "active"
+    assert ("TimelockedWeightCommits", chain.finalized) in chain.reads
+
+
+@pytest.mark.parametrize(
+    ("evidence", "history"),
+    [
+        ("set_weights", {"LastUpdate": 950, "Weights": [(1, 65535)]}),
+        ("row_without_last_update", {"Weights": [(5, 65535)]}),
+        ("last_update_moved", {"LastUpdate": 950}),
+        ("never_updated_vector", {"LastUpdate": 0}),
+        (
+            "pending_cr2_commit",
+            {"LastUpdate": 950, "WeightCommits": [("0x01", 7, 950, 0)]},
+        ),
+        ("pending_cr4_commit", {}),
+        ("expired_cr2_commit", {"WeightCommits": [("0x03", 1, 901, 0)]}),
+    ],
+)
+@pytest.mark.parametrize("permit", [False, True])
+def test_any_recipient_vote_or_commit_returns_to_the_legacy_vote(
+    storage: Storage,
+    mock_validator_config: bt.Config,
+    enabled: None,
+    evidence: str,
+    history: dict[str, object],
+    permit: bool,
+) -> None:
+    chain = TreasuryReplayChain(storage)
+    record_resolved_scores(storage, chain)
+    validator = _start(chain, mock_validator_config)
+    chain.permits[5] = permit
+    chain.histories[0].update(history)
+    if evidence == "pending_cr4_commit":
+        chain.histories[0]["TimelockedWeightCommits"] = [
+            (chain.hotkeys[5], 950, "0x02", 9)
+        ]
+    chain.finalize(chain.update_text(200, 8000))
+
+    validator.set_weights()
+
+    assert chain.submissions == [EARNED]
+    assert validator._emission_allocation["config_status"] == "recipient_ineligible"
+
+
+def test_another_validators_commit_does_not_make_the_recipient_a_voter(
+    storage: Storage, mock_validator_config: bt.Config, enabled: None
+) -> None:
+    chain = TreasuryReplayChain(storage)
+    record_resolved_scores(storage, chain)
+    validator = _start(chain, mock_validator_config)
+    chain.histories[0]["TimelockedWeightCommits"] = [(chain.hotkeys[1], 950, "0x", 9)]
+    chain.finalize(chain.update_text(200, 8000))
+
+    validator.set_weights()
+
+    assert chain.submissions == [ROUTED_8000]
+
+
+@pytest.mark.parametrize("problem", ["second_mechanism_vote", "unsupported_runtime"])
+def test_unproven_history_on_any_mechanism_returns_to_the_legacy_vote(
+    storage: Storage, mock_validator_config: bt.Config, enabled: None, problem: str
+) -> None:
+    chain = TreasuryReplayChain(storage)
+    record_resolved_scores(storage, chain)
+    validator = _start(chain, mock_validator_config)
+    if problem == "second_mechanism_vote":
+        chain.histories.append({**never_voted(chain.registered_at), "LastUpdate": 950})
+    else:
+        chain.missing_storage = "TimelockedWeightCommits"
+    chain.finalize(chain.update_text(200, 8000))
+
+    validator.set_weights()
+
+    assert chain.submissions == [EARNED]
+    assert validator._emission_allocation["config_status"] == "recipient_ineligible"
 
 
 def test_no_eligible_scores_preserves_owner_fallback_without_reading_channel(

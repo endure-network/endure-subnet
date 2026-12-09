@@ -55,7 +55,13 @@ def test_positive_blended_prediction_disqualifies_even_at_zero_pooled_weight(
 
 @pytest.mark.parametrize(
     "problem",
-    ["permit", "custody_missing", "permits_missing", "owner_changed", "payer_migrated"],
+    [
+        "voted",
+        "custody_missing",
+        "history_malformed",
+        "owner_changed",
+        "payer_migrated",
+    ],
 )
 def test_recipient_ineligibility_is_distinct_from_unknown_chain_facts(
     storage: Storage,
@@ -66,8 +72,10 @@ def test_recipient_ineligibility_is_distinct_from_unknown_chain_facts(
     chain = TreasuryReplayChain(storage)
     record_resolved_scores(storage, chain)
     validator = _start(chain, mock_validator_config)
-    if problem == "permit":
-        chain.permits[5] = True
+    if problem == "voted":
+        chain.histories[0]["LastUpdate"] = chain.registered_at + 1
+    elif problem == "history_malformed":
+        chain.histories[0]["Weights"] = "not-a-row"
     proposal = chain.update_text(200, 8000)
     if problem == "payer_migrated":
         chain.owner_coldkey = chain.coldkeys[176] = "successor-coldkey"
@@ -75,20 +83,18 @@ def test_recipient_ineligibility_is_distinct_from_unknown_chain_facts(
     assert chain.finalized_info is not None
     if problem == "custody_missing":
         chain.finalized_info.coldkeys[5] = ""
-    elif problem == "permits_missing":
-        chain.finalized_info.validator_permit = None
     elif problem == "owner_changed":
         chain.owner_coldkey = chain.coldkeys[176] = "head-owner-coldkey"
 
     validator.set_weights()
 
-    if problem in ("custody_missing", "permits_missing"):
+    if problem in ("custody_missing", "history_malformed"):
         assert not chain.submissions
         assert validator._emission_blocked_reason == "treasury_snapshot_inconsistent"
     else:
         assert chain.submissions == [EARNED]
         assert validator._emission_allocation["config_status"] == (
-            "recipient_ineligible" if problem == "permit" else "owner_changed"
+            "recipient_ineligible" if problem == "voted" else "owner_changed"
         )
 
 

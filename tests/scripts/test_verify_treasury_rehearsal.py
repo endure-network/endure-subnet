@@ -36,15 +36,90 @@ def expected() -> Expected:
     )
 
 
+ALPHA: Final = 1_000_000_000
+# phase, policy block, channel, split, candidate weights for UIDs 0/2/3/4,
+# custody stake on the owner validator before the window, auto-staked pay,
+# other growth (dividends), recipient permit and own stake, and the block of
+# the candidate's originating submission.
+PHASES: Final = (
+    (
+        "baseline",
+        1,
+        "absent",
+        (200, 9800, 0),
+        (65535, 0, 446, 891),
+        0,
+        0,
+        0,
+        False,
+        0,
+        2,
+    ),
+    (
+        "route_9800",
+        8,
+        "active",
+        (200, 0, 9800),
+        (0, 65535, 446, 891),
+        0,
+        20,
+        0,
+        False,
+        0,
+        9,
+    ),
+    (
+        "route_8000",
+        15,
+        "active",
+        (200, 1800, 8000),
+        (14745, 65535, 546, 1092),
+        20,
+        13,
+        2,
+        False,
+        0,
+        16,
+    ),
+    (
+        "route_permitted",
+        22,
+        "active",
+        (200, 1800, 8000),
+        (14745, 65535, 546, 1092),
+        35,
+        13,
+        2,
+        True,
+        7,
+        23,
+    ),
+    (
+        "post_drain",
+        36,
+        "revoke",
+        (200, 9800, 0),
+        (65535, 0, 446, 891),
+        50,
+        0,
+        1,
+        True,
+        7,
+        33,
+    ),
+)
+
+
 def _evidence(genesis: str, netuid: int) -> Record:
     chain: Record = {
         "genesis_hash": genesis,
         "spec_name": "subtensor",
-        "spec_version": 497,
+        "spec_version": 499,
         "netuid": netuid,
     }
     position: Record = {"netuid": netuid, "hotkey": _id(4), "coldkey": _id(5)}
     hotkeys = [_id(i) for i in (7, 8, 4, 9, 10, 11)]
+    stake_position: Record = {"netuid": netuid, "hotkey": hotkeys[0], "coldkey": _id(5)}
     owner: Record = {"uid": 0, "hotkey": hotkeys[0]}
     policy: Record = {
         "owner": owner,
@@ -55,22 +130,20 @@ def _evidence(genesis: str, netuid: int) -> Record:
         "reserve_payer": _id(6),
     }
     windows: list[JsonValue] = []
-    for phase, base, channel, split, weights, balance, credit in (
-        ("baseline", 1, "absent", [200, 9800, 0], [65535, 0, 446, 891], 500, 0),
-        ("route_9800", 8, "active", [200, 0, 9800], [0, 65535, 446, 891], 500, 20),
-        (
-            "route_8000",
-            15,
-            "active",
-            [200, 1800, 8000],
-            [14745, 65535, 546, 1092],
-            520,
-            13,
-        ),
-        ("post_drain", 32, "revoke", [200, 9800, 0], [65535, 0, 446, 891], 533, 0),
-    ):
+    for (
+        phase,
+        base,
+        channel,
+        split,
+        weights,
+        balance,
+        credit,
+        other,
+        permit,
+        stake,
+        submitted,
+    ) in PHASES:
         active = channel == "active"
-        submitted = 28 if phase == "post_drain" else base + 1
         encoded = tuple(
             (uid, w) for uid, w in zip((0, 2, 3, 4), weights, strict=True) if w
         )
@@ -134,27 +207,43 @@ def _evidence(genesis: str, netuid: int) -> Record:
                 "treasury_pre_clip": split[2],
                 "treasury_post_clip": split[2] - 100 if active else 0,
             },
+            "recipient_state": {
+                "block": base,
+                "uid": 2,
+                "validator_permit": permit,
+                "stake_alpha_rao": stake * ALPHA,
+                "block_at_registration": 0,
+                "last_update_blocks": [0],
+                "weight_row_entries": [0],
+                "queued_commits": 0,
+            },
             "before": {
                 "block": base + 3,
-                "position": position.copy(),
-                "registered_coldkey": _id(5),
-                "balance_alpha_rao": balance,
+                "position": stake_position.copy(),
+                "registered_coldkey": _id(6),
+                "balance_alpha_rao": balance * ALPHA,
             },
             "after": {
                 "block": base + 5,
-                "position": position.copy(),
-                "registered_coldkey": _id(5),
-                "balance_alpha_rao": balance + credit,
+                "position": stake_position.copy(),
+                "registered_coldkey": _id(6),
+                "balance_alpha_rao": (balance + credit + other) * ALPHA,
             },
-            "alpha_receipt": {
+            "auto_stake": {
                 "block": base + 4,
-                "position": position.copy(),
-                "gross_credit_alpha_rao": credit,
-            },
+                "event_index": 3,
+                "netuid": netuid,
+                "destination": hotkeys[0],
+                "hotkey": _id(4),
+                "owner": _id(5),
+                "incentive_alpha_rao": credit * ALPHA,
+            }
+            if active
+            else None,
         }
         windows.append(window)
     return {
-        "schema_version": 2,
+        "schema_version": 3,
         "chain": chain,
         "blocks": [
             {
@@ -164,7 +253,7 @@ def _evidence(genesis: str, netuid: int) -> Record:
                 "chain": chain.copy(),
                 "finalized": True,
             }
-            for n in range(1, 38)
+            for n in range(1, 42)
         ],
         "candidate": {
             "process_instance": "run-1",
@@ -176,14 +265,23 @@ def _evidence(genesis: str, netuid: int) -> Record:
             "protocol_digest": f"0x{CURRENT_VERSION_DIGEST}",
         },
         "position": position,
+        "stake_position": stake_position,
         "windows": windows,
+        "outside_stake": {
+            "block": 21,
+            "event_index": 1,
+            "coldkey": _id(13),
+            "hotkey": _id(4),
+            "netuid": netuid,
+            "alpha_rao": 7 * ALPHA,
+        },
         "revoke": {
-            "policy": {**policy, "block": 24, "channel": "revoke"},
+            "policy": {**policy, "block": 29, "channel": "revoke"},
             "event_index": 1,
         },
         "drain": {
-            "last_pre_revoke_reveal_block": 26,
-            "rollover_block": 30,
+            "last_pre_revoke_reveal_block": 31,
+            "rollover_block": 35,
             "pending_pre_revoke_reveals": 0,
         },
     }
@@ -265,11 +363,27 @@ def test_cli_checks_candidate_only_and_requires_independent_release_pins(
         [1337, 65535, 0],
         [1337, 0, 65535],
         [1638, 14745, 65535],
+        [1638, 14745, 65535],
         [1337, 65535, 0],
     ]
     assert [
-        w["alpha_receipt"]["gross_credit_alpha_rao"] for w in report["windows"]
-    ] == [0, 20, 13, 0]
+        None if w["auto_stake"] is None else w["auto_stake"]["incentive_alpha_rao"]
+        for w in report["windows"]
+    ] == [None, 20 * ALPHA, 13 * ALPHA, 13 * ALPHA, None]
+    assert [w["stake_growth_alpha_rao"] for w in report["windows"]] == [
+        0,
+        20 * ALPHA,
+        15 * ALPHA,
+        15 * ALPHA,
+        ALPHA,
+    ]
+    assert [w["recipient_permit"] for w in report["windows"]] == [
+        False,
+        False,
+        False,
+        True,
+        True,
+    ]
 
 
 def test_revoked_baseline_accepts_stale_outside_row_with_wide_earned_aggregate(
@@ -361,11 +475,33 @@ def test_rejects_wrong_chain_even_with_consistent_pins(
         ("candidate.protocol_digest", _id(12), "protocol contract"),
         ("position.hotkey", _id(12), "designated treasury hotkey"),
         ("position.coldkey", _id(12), "designated treasury hotkey"),
-        ("windows.1.after.balance_alpha_rao", 500, "does not reconcile"),
-        ("windows.2.before.registered_coldkey", _id(12), "wrong owned Alpha"),
+        ("stake_position.hotkey", _id(12), "owner validator"),
+        ("stake_position.coldkey", _id(12), "owner validator"),
+        ("windows.2.before.registered_coldkey", _id(5), "owner-validator stake"),
+        ("windows.2.before.position.hotkey", _id(4), "owner-validator stake"),
         ("windows.2.after.block", 19, "endpoint block"),
-        ("windows.2.alpha_receipt.position.netuid", 3, "Alpha receipt position"),
-        ("windows.2.alpha_receipt.block", 20, "Alpha receipt position or epoch"),
+        ("windows.1.after.balance_alpha_rao", 19 * ALPHA, "grew less than"),
+        ("windows.2.auto_stake.block", 18, "pay to the owner validator"),
+        ("windows.2.auto_stake.destination", _id(9), "pay to the owner validator"),
+        ("windows.2.auto_stake.hotkey", _id(9), "pay to the owner validator"),
+        ("windows.2.auto_stake.owner", _id(6), "pay to the owner validator"),
+        ("windows.2.auto_stake.netuid", 3, "pay to the owner validator"),
+        ("windows.2.recipient_state.block", 16, "not read at the policy block"),
+        ("windows.2.recipient_state.uid", 3, "not read at the policy block"),
+        ("windows.2.recipient_state.last_update_blocks", [16], "set or committed"),
+        ("windows.3.recipient_state.last_update_blocks", [0, 9], "set or committed"),
+        ("windows.3.recipient_state.weight_row_entries", [3], "set or committed"),
+        ("windows.4.recipient_state.queued_commits", 1, "set or committed"),
+        ("windows.0.recipient_state.weight_row_entries", [0, 0], "set or committed"),
+        ("windows.1.recipient_state.stake_alpha_rao", 1, "keep the treasury hotkey"),
+        ("windows.2.recipient_state.validator_permit", True, "keep the treasury"),
+        ("windows.3.recipient_state.validator_permit", False, "give the treasury"),
+        ("windows.3.recipient_state.stake_alpha_rao", 0, "give the treasury"),
+        ("outside_stake.coldkey", _id(5), "another coldkey"),
+        ("outside_stake.coldkey", _id(6), "another coldkey"),
+        ("outside_stake.hotkey", _id(9), "another coldkey"),
+        ("outside_stake.block", 20, "anchors out of order"),
+        ("outside_stake.block", 22, "anchors out of order"),
         ("windows.1.policy.recipient.hotkey", _id(12), "recipient mismatch"),
         ("windows.2.treasury_uid", 3, "owner or treasury UID/hotkey mismatch"),
         (
@@ -390,7 +526,7 @@ def test_rejects_wrong_chain_even_with_consistent_pins(
         ("windows.0.candidate_row.targets.1.weight", 455, "rounding tolerance"),
         ("windows.1.candidate_row.targets.1.weight", 500, "rounding tolerance"),
         ("windows.2.candidate_row.targets.2.weight", 600, "rounding tolerance"),
-        ("windows.3.candidate_row.targets.1.weight", 455, "rounding tolerance"),
+        ("windows.4.candidate_row.targets.1.weight", 455, "rounding tolerance"),
         ("windows.1.candidate_row.targets.1.weight", 447, "confirmed intent hash"),
         (
             "windows.1.candidate_row.treasury_post_clip",
@@ -405,7 +541,7 @@ def test_rejects_wrong_chain_even_with_consistent_pins(
         (
             "windows.1.phase",
             "route_8000",
-            "baseline, route_9800, route_8000, post_drain in order",
+            "route_8000, route_permitted, post_drain in order",
         ),
         ("windows.2.candidate_row.process_instance", "new-run", "process instance"),
         ("windows.2.candidate_row.submission.version_key", 2045, "submission identity"),
@@ -420,14 +556,15 @@ def test_rejects_wrong_chain_even_with_consistent_pins(
         ("windows.2.candidate_row.submission.mode", "direct", "direct submission"),
         ("windows.2.candidate_row.observed_block", 18, "out-of-window"),
         ("revoke.policy.channel", "absent", "wrong channel state"),
-        ("windows.3.applied_split_bps", [200, 1800, 8000], "wrong prepared split"),
-        ("windows.3.candidate_row.submission.block", 25, "stale or out-of-window"),
-        ("windows.3.candidate_row.applied_block", 31, "not active at rollover"),
-        ("drain.last_pre_revoke_reveal_block", 31, "anchors out of order"),
+        ("windows.4.applied_split_bps", [200, 1800, 8000], "wrong prepared split"),
+        ("windows.3.applied_split_bps", [200, 0, 9800], "wrong prepared split"),
+        ("windows.4.candidate_row.submission.block", 30, "stale or out-of-window"),
+        ("windows.4.candidate_row.applied_block", 36, "not active at rollover"),
+        ("drain.last_pre_revoke_reveal_block", 36, "anchors out of order"),
         ("blocks.0.chain.spec_version", 496, "chain/spec/netuid mismatch"),
         ("blocks.0.hash_at_height", _id(100), "hash lookup mismatch"),
         ("blocks.1.height", 1, "strictly increasing"),
-        ("blocks.36.height", 40, "missing finalized block pins"),
+        ("blocks.40.height", 45, "missing finalized block pins"),
     ],
 )
 def test_rejects_inconsistent_evidence(
@@ -444,19 +581,25 @@ def test_rejects_inconsistent_evidence(
 
 
 @pytest.mark.parametrize(
-    ("index", "credit", "start"), [(1, 0, 500), (2, 0, 520), (3, 5, 533)]
+    ("index", "error"),
+    [
+        (1, "missing AutoStakeAdded"),
+        (3, "missing AutoStakeAdded"),
+        (0, "paid while not routed"),
+        (4, "paid while not routed"),
+    ],
 )
-def test_credit_must_match_phase_even_when_balances_reconcile(
-    evidence: Record,
-    expected: Expected,
-    index: int,
-    credit: int,
-    start: int,
+def test_auto_stake_must_match_phase_even_when_balances_grow(
+    evidence: Record, expected: Expected, index: int, error: str
 ) -> None:
-    _replace(evidence, f"windows.{index}.alpha_receipt.gross_credit_alpha_rao", credit)
-    _replace(evidence, f"windows.{index}.after.balance_alpha_rao", start + credit)
+    event: JsonValue = None
+    if index in (0, 4):
+        windows = evidence["windows"]
+        assert isinstance(windows, list) and isinstance(windows[2], dict)
+        event = windows[2]["auto_stake"]
+    _replace(evidence, f"windows.{index}.auto_stake", event)
 
-    with pytest.raises(EvidenceError, match="wrong Alpha credit for phase"):
+    with pytest.raises(EvidenceError, match=error):
         verify(_parse(evidence), expected)
 
 
@@ -470,7 +613,12 @@ def test_credit_must_match_phase_even_when_balances_reconcile(
         ("windows.1.candidate_row.targets.0.weight", "65535"),
         ("windows.1.candidate_row.targets.0.uid", 65536),
         ("drain.pending_pre_revoke_reveals", 1),
-        ("windows.1.alpha_receipt.gross_credit_alpha_rao", "20"),
+        ("windows.1.auto_stake.incentive_alpha_rao", "20"),
+        ("windows.1.auto_stake.incentive_alpha_rao", 0),
+        ("windows.3.recipient_state.validator_permit", 1),
+        ("windows.3.recipient_state.last_update_blocks", []),
+        ("outside_stake.alpha_rao", 0),
+        ("schema_version", 2),
     ],
 )
 def test_rejects_invalid_wire_values(

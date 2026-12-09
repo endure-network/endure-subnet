@@ -103,7 +103,7 @@ def test_mainnet_requires_genesis_sn30_pinned_owner_and_mainnet_stage(
 
 
 @pytest.mark.parametrize("network", ["testnet", "mainnet"])
-def test_release_is_dormant_until_activation_and_returns_on_revoke(
+def test_release_routes_through_an_outside_permit_and_returns_on_revoke(
     storage: Storage, mock_validator_config: bt.Config, network: str
 ) -> None:
     testnet = network == "testnet"
@@ -134,7 +134,10 @@ def test_release_is_dormant_until_activation_and_returns_on_revoke(
         (None, "absent", legacy),
     ]
 
-    for text, status, vote in steps:
+    for step, (text, status, vote) in enumerate(steps):
+        if step == 2:
+            # Someone else's stake gives the never-voting recipient a permit.
+            chain.permits[5] = True
         chain.finalize(text)
         validator.set_weights()
 

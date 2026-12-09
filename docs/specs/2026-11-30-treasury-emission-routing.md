@@ -18,16 +18,24 @@ Treasury and burn have no score provenance and are not part of a rounding pool.
 The treasury hotkey must resolve to one registered UID in the recorded chain
 snapshot and the same UID in the voting metagraph. Its coldkey must match the
 authorized coldkey and differ from both the treasury hotkey and the subnet
-owner's coldkey. The recipient must not be the owner, a permitted validator
-(including the voter), or a hotkey with a positive pre-pooling blended score.
-A prediction miner cannot qualify by rounding to zero. A UID alone
-never authorizes payment.
+owner's coldkey. The recipient must not be the owner or a hotkey with a
+positive pre-pooling blended score, and it must never have set or committed
+weights since it registered, so no voting validator qualifies, including the
+voter. A prediction miner cannot qualify by rounding to zero. A UID alone never
+authorizes payment.
 
-Each epoch gives validator permits to the top `MaxValidators` UIDs by the
-runtime's effective stake. When every registered UID fits those slots, a
-treasury stake credit can give the recipient a permit at the next epoch. Its
-next vote then uses the legacy split with status `recipient_ineligible` while
-it holds the permit.
+A validator permit does not disqualify the recipient. Each epoch gives permits
+to the top `MaxValidators` UIDs by effective stake, and anyone can stake onto
+any hotkey, so the recipient doesn't control its permit. It does control
+voting. At the finalized block, each mechanism's `LastUpdate` for the UID must
+still equal its `BlockAtRegistration` and its `Weights` row must be empty. The
+hotkey must also have no `WeightCommits` or `TimelockedWeightCommits` entry.
+Registration sets `LastUpdate` to the registration block. Every later set or
+commit (direct, delegated, CR2 or CR4) writes the row or moves `LastUpdate`. A
+commit stays queued until it is revealed or expires. If any fact shows a vote,
+or the runtime can't show all four, the vote uses the legacy split with status
+`recipient_ineligible`. Only finalized state counts, so a recipient's vote takes
+effect at the first planned vote after it finalizes.
 
 ## Configuration and precedence
 
@@ -53,14 +61,14 @@ legacy split. Missing, revoked, malformed, unsupported, or provably ineligible
 records use the legacy plan and report why. An unreadable channel blocks with
 `treasury_config_unavailable`. A record written after its finalized snapshot,
 or missing chain custody for a positive earned UID at planning or a paid UID
-at submission, blocks with `treasury_snapshot_inconsistent`, as does incomplete
-treasury permit evidence. With no
+at submission, blocks with `treasury_snapshot_inconsistent`, as does malformed
+recipient weight evidence. With no
 eligible positive score (including voter-only scores), skip the treasury read
 and preserve the legacy vote. If a valid split loses a positive bucket in u16
 encoding, use the whole legacy split with status `unencodable`; don't move the
 lost weight between buckets. An invalid prepared vector still blocks before
-broadcast. Recheck named UIDs, owner identity, treasury custody, and permit
-status at submission.
+broadcast. Recheck named UIDs, owner identity, and treasury custody at
+submission.
 
 An absent or revoked treasury record needs no treasury recipient address.
 On a candidate fallback vote, check public custody at planning and submission
@@ -96,8 +104,11 @@ All checks use one finalized head:
   including an invalid one, is unexpected: revoke it first.
 - **Recipient:** `update` requires an eligible recipient whose custody coldkey
   owns no other registered hotkey on the subnet, so it is not also the owner, a
-  validator, or a miner. It reports the recipient UID, registered UIDs, permit
-  slots, and permitted UIDs.
+  validator, or a miner. Its pay must reach the owner validator: custody's
+  `AutoStakeDestination` on the subnet is the owner hotkey, `CollateralLockShare`
+  is 0, and the treasury hotkey has no `MinerCollateral` row. It reports the
+  recipient UID, its permit and own stake, the auto-stake destination, registered
+  UIDs, permit slots, and permitted UIDs.
 - **Upgrade:** `update` requires `--upgraded-validator` hotkeys holding more
   than Kappa of the active permitted validator stake. Yuma clips each weight to
   the level that more than Kappa of that stake supports, so an under-upgraded
@@ -127,7 +138,12 @@ masks self and stale UID weights and clips weights by active validator stake.
 withholds miner incentive sent to the owner hotkey or another registered
 hotkey under the subnet owner's coldkey. A qualifying non-owner hotkey earns
 miner incentive as subnet Alpha stake under its own coldkey, not liquid TAO.
-Check runtime-specific collateral locks and auto-stake destinations. Keep the
+On spec `499`, collateral capture takes its share first and keeps it on the
+hotkey. The rest is staked to the coldkey's `AutoStakeDestination` on that
+subnet, or to the hotkey itself if none is set, and emits `AutoStakeAdded`.
+Point custody's destination at the owner validator before the first payment.
+The treasury's pay then becomes custody stake on the owner validator, adding to
+its vote, and the treasury hotkey holds no stake of its own. Keep the
 operating hotkey separate from the coldkey that authorizes unstaking and
 spending. Registration costs TAO. If treasury funds are needed in liquid TAO,
 the custody coldkey authorizes unstaking through the subnet pool; budget for

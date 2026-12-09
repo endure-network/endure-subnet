@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, replace
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
 from typing import Final
 from unittest.mock import Mock
 
@@ -89,6 +90,26 @@ def runtime() -> Runtime:
     return treasury_runtime()
 
 
+def subtensor_facts(**changes: object) -> dict[str, object]:
+    """Finalized SubtensorModule facts for RECIPIENT and CUSTODY.
+
+    The recipient registered at block 100 and never voted; custody
+    auto-stakes to the owner validator; collateral is off.
+    """
+    facts: dict[str, object] = {
+        "MechanismCountCurrent": 1,
+        "BlockAtRegistration": 100,
+        "LastUpdate": [500, 100, BLOCK - 300, BLOCK - 200],
+        "Weights": [],
+        "WeightCommits": None,
+        "TimelockedWeightCommits": [],
+        "AutoStakeDestination": OWNER,
+        "CollateralLockShare": 0,
+        "MinerCollateral": [],
+    }
+    return facts | changes
+
+
 @dataclass(frozen=True, slots=True)
 class FinalizedState:
     snapshot: Snapshot = Snapshot()
@@ -98,6 +119,7 @@ class FinalizedState:
     netuid: int = 504
     genesis: str = TESTNET_GENESIS_HASH
     endpoint: str = "wss://test.finney.opentensor.ai:443"
+    subtensor: Mapping[str, object] = field(default_factory=subtensor_facts)
 
 
 def _offline_connection(runtime: Runtime, state: FinalizedState) -> Mock:
@@ -115,8 +137,23 @@ def _offline_connection(runtime: Runtime, state: FinalizedState) -> Mock:
 
     def query_module(
         module: str, name: str, params: list[int | str], block: int
-    ) -> ScaleType:
+    ) -> ScaleType | Mock:
         assert block == BLOCK
+        if module == "SubtensorModule":
+            uid = state.snapshot.hotkeys.index(RECIPIENT)
+            assert (
+                params
+                == {
+                    "MechanismCountCurrent": [state.netuid],
+                    "BlockAtRegistration": [state.netuid, uid],
+                    "LastUpdate": [state.netuid],
+                    "Weights": [state.netuid, uid],
+                    "WeightCommits": [state.netuid, RECIPIENT],
+                    "AutoStakeDestination": [CUSTODY, state.netuid],
+                    "CollateralLockShare": [state.netuid],
+                }[name]
+            )
+            return Mock(value=state.subtensor[name])
         key = StorageKey.create_from_storage_function(
             module, name, params, runtime.runtime_config, runtime.metadata
         )
@@ -124,10 +161,22 @@ def _offline_connection(runtime: Runtime, state: FinalizedState) -> Mock:
         raw = storage.get(bytes(key.data))
         return key.decode_scale_value(ScaleBytes(raw) if raw is not None else None)
 
+    def query_map(
+        module: str, name: str, params: list[int | str], block: int
+    ) -> list[tuple[object, object]]:
+        assert module == "SubtensorModule" and block == BLOCK
+        value = state.subtensor[name]
+        if name == "TimelockedWeightCommits":
+            assert params == [state.netuid]
+            return [(9, value)] if value else []
+        assert name == "MinerCollateral" and params == [state.netuid, RECIPIENT]
+        assert isinstance(value, list)
+        return value
+
     def metagraph(netuid: int, *, selected_indices: list[int], block: int) -> Snapshot:
         assert netuid == state.netuid
         assert block == BLOCK
-        assert {0, 5, 6, 7, 52, 53, 57} <= set(selected_indices)
+        assert {0, 5, 6, 7, 52, 53} <= set(selected_indices)
         return state.snapshot
 
     def legacy(
@@ -151,6 +200,7 @@ def _offline_connection(runtime: Runtime, state: FinalizedState) -> Mock:
             "get_block_hash",
             "get_metagraph_info",
             "query_module",
+            "query_map",
             "get_commitment_metadata",
             "get_stake",
             "close",
@@ -164,6 +214,7 @@ def _offline_connection(runtime: Runtime, state: FinalizedState) -> Mock:
     }.__getitem__
     chain.get_metagraph_info.side_effect = metagraph
     chain.query_module.side_effect = query_module
+    chain.query_map.side_effect = query_map
     chain.get_commitment_metadata.side_effect = legacy
     return Mock(return_value=chain)
 
@@ -503,7 +554,9 @@ def test_mainnet_read_is_available_but_revoke_requires_the_pinned_owner_and_subn
 
 
 def _mainnet(
-    snapshot: Snapshot = Snapshot(), payload: str | None = None
+    snapshot: Snapshot = Snapshot(),
+    payload: str | None = None,
+    facts: Mapping[str, object] | None = None,
 ) -> FinalizedState:
     return FinalizedState(
         snapshot=snapshot,
@@ -511,6 +564,7 @@ def _mainnet(
         netuid=30,
         genesis=MAINNET_GENESIS_HASH,
         endpoint="wss://entrypoint-finney.opentensor.ai:443",
+        subtensor=subtensor_facts() if facts is None else facts,
     )
 
 
@@ -534,6 +588,9 @@ def test_mainnet_update_binds_the_pinned_owner_on_subnet_30(
     assert report["payload"] == PROPOSED and report["broadcast"] is False
     assert report["recipient"] == {
         "uid": 1,
+        "validator_permit": False,
+        "own_stake_rao": 0,
+        "auto_stake_destination": OWNER,
         "registered_uids": 4,
         "permit_slots": 64,
         "permitted_uids": 2,
@@ -588,12 +645,6 @@ def test_mainnet_update_binds_the_pinned_owner_on_subnet_30(
             replace(Snapshot(), kappa=0), (VALIDATOR,), "stake evidence", id="no-kappa"
         ),
         pytest.param(
-            replace(Snapshot(), validator_permit=(False, True, True, True)),
-            (VALIDATOR,),
-            "not eligible",
-            id="permitted-recipient",
-        ),
-        pytest.param(
             replace(Snapshot(), coldkeys=(COLD, CUSTODY, CUSTODY, PEER_COLD)),
             (VALIDATOR,),
             "only the treasury hotkey",
@@ -615,7 +666,7 @@ def test_mainnet_update_binds_the_pinned_owner_on_subnet_30(
         pytest.param(
             replace(Snapshot(), coldkeys=(COLD, COLD, VALIDATOR_COLD, PEER_COLD)),
             (VALIDATOR,),
-            "not eligible",
+            "neither owner key",
             id="owner-custody",
         ),
     ],
@@ -635,6 +686,77 @@ def test_mainnet_update_refuses_unsafe_owner_recipient_or_upgrade(
     ]
     for hotkey in declared:
         args += ["--upgraded-validator", hotkey]
+
+    assert main(args, connect=connect) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == "" and error in captured.err
+    connect.return_value.substrate.compose_call.assert_not_called()
+
+
+def test_update_accepts_a_recipient_that_outside_stake_gave_a_permit(
+    runtime: Runtime, capsys: pytest.CaptureFixture[str]
+) -> None:
+    snapshot = replace(
+        Snapshot(),
+        validator_permit=(False, True, True, True),
+        total_stake=tuple(Balance.from_rao(rao) for rao in (900, 50, 600, 400)),
+    )
+    connect = _offline_connection(runtime, _mainnet(snapshot))
+
+    assert main(_mainnet_update(), connect=connect) == 0
+
+    recipient = json.loads(capsys.readouterr().out)["recipient"]
+    assert (recipient["validator_permit"], recipient["own_stake_rao"]) == (True, 50)
+
+
+@pytest.mark.parametrize(
+    ("facts", "error"),
+    [
+        pytest.param({"LastUpdate": [500, 101, 1, 1]}, "set or committed", id="voted"),
+        pytest.param({"Weights": [(2, 65535)]}, "set or committed", id="weight-row"),
+        pytest.param(
+            {"WeightCommits": [("0x01", 3, 101, 0)]}, "set or committed", id="cr2"
+        ),
+        pytest.param(
+            {"TimelockedWeightCommits": [(RECIPIENT, 101, "0x02", 9)]},
+            "set or committed",
+            id="pending-cr4",
+        ),
+        pytest.param({"AutoStakeDestination": None}, "auto-stake", id="no-auto-stake"),
+        pytest.param(
+            {"AutoStakeDestination": VALIDATOR}, "auto-stake", id="other-validator"
+        ),
+        pytest.param(
+            {"AutoStakeDestination": RECIPIENT}, "auto-stake", id="auto-stake-self"
+        ),
+        pytest.param({"CollateralLockShare": 1}, "collateral lock share", id="lock"),
+        pytest.param(
+            {"MinerCollateral": [((30, RECIPIENT, CUSTODY), {"locked": 1})]},
+            "collateral row",
+            id="collateral-row",
+        ),
+    ],
+)
+@pytest.mark.parametrize("network", ["mainnet", "testnet"])
+def test_update_refuses_a_recipient_whose_pay_would_not_reach_the_owner_validator(
+    runtime: Runtime,
+    capsys: pytest.CaptureFixture[str],
+    facts: dict[str, object],
+    error: str,
+    network: str,
+) -> None:
+    state = (
+        _mainnet(facts=subtensor_facts(**facts))
+        if network == "mainnet"
+        else FinalizedState(subtensor=subtensor_facts(**facts))
+    )
+    args = (
+        _mainnet_update()
+        if network == "mainnet"
+        else [*_args("update"), "--signer-coldkey", COLD]
+    )
+    connect = _offline_connection(runtime, state)
 
     assert main(args, connect=connect) == 1
 

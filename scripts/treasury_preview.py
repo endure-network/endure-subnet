@@ -32,6 +32,7 @@ from endure.runtime.treasury_config import (
     TreasuryShares,
     owner_controls_hotkey,
     read_treasury_record,
+    recipient_voted,
     revoke_payload,
     treasury_uid,
 )
@@ -115,6 +116,7 @@ def _read_details(
                 treasury_hotkey=destination.hotkey,
                 custody_coldkey=destination.coldkey,
                 finalized_treasury_uid=treasury_uid(snapshot, destination),
+                recipient_voted=record.recipient_voted,
             )
     if args.position_hotkey is not None:
         position = TreasuryDestination(args.position_hotkey, args.position_coldkey)
@@ -257,25 +259,8 @@ def _update_preflight(
         raise TreasuryReadError("incomplete finalized validator stake evidence")
     report: dict[str, object] = {}
     if (destination := config.destination) is not None:
-        uid = treasury_uid(record.snapshot, destination)
-        if uid is None:
-            raise TreasuryConfigError(
-                "treasury recipient is not eligible at the finalized head"
-            )
-        owned = [
-            hotkey
-            for hotkey, coldkey in zip(hotkeys, facts.coldkeys, strict=True)
-            if coldkey == destination.coldkey
-        ]
-        if owned != [destination.hotkey]:
-            raise TreasuryConfigError(
-                "the custody coldkey must own only the treasury hotkey on this subnet"
-            )
-        report["recipient"] = dict(
-            uid=uid,
-            registered_uids=len(hotkeys),
-            permit_slots=facts.max_validators,
-            permitted_uids=sum(permit is True for permit in facts.validator_permit),
+        report["recipient"] = _recipient_preflight(
+            chain, args.netuid, record.snapshot, facts, destination
         )
     voters = {
         hotkey: facts.total_stake[uid].rao
@@ -299,6 +284,71 @@ def _update_preflight(
             f"active permitted stake ({upgraded} of {total} rao)"
         )
     return report
+
+
+def _recipient_preflight(
+    chain: bt.Subtensor,
+    netuid: int,
+    snapshot: TreasuryMetagraph,
+    facts: bt.MetagraphInfo,
+    destination: TreasuryDestination,
+) -> dict[str, object]:
+    """Refuse a recipient validators would not pay, or whose pay would not
+    reach the owner validator as custody stake."""
+    block, owner_hotkey = snapshot.block, snapshot.owner_hotkey
+    uid = treasury_uid(snapshot, destination)
+    if uid is None or owner_hotkey is None:
+        raise TreasuryConfigError(
+            "the treasury hotkey must be registered under the custody coldkey "
+            "and be neither owner key"
+        )
+    owned = [
+        hotkey
+        for hotkey, coldkey in zip(facts.hotkeys, facts.coldkeys, strict=True)
+        if coldkey == destination.coldkey
+    ]
+    if owned != [destination.hotkey]:
+        raise TreasuryConfigError(
+            "the custody coldkey must own only the treasury hotkey on this subnet"
+        )
+    if recipient_voted(chain, netuid, uid, destination.hotkey, block):
+        raise TreasuryConfigError(
+            "the treasury hotkey has set or committed weights; validators never "
+            "pay a recipient that has voted"
+        )
+    auto_stake = _storage(
+        chain, "AutoStakeDestination", [destination.coldkey, netuid], block
+    )
+    if auto_stake != owner_hotkey:
+        raise TreasuryConfigError(
+            "the custody coldkey must auto-stake to the owner validator "
+            f"{owner_hotkey} on this subnet (set_coldkey_auto_stake_hotkey)"
+        )
+    if _storage(chain, "CollateralLockShare", [netuid], block) != 0:
+        raise TreasuryConfigError(
+            "collateral lock share must be 0: locked collateral stays on the "
+            "treasury hotkey instead of reaching the owner validator"
+        )
+    collateral = chain.query_map(
+        "SubtensorModule", "MinerCollateral", [netuid, destination.hotkey], block
+    )
+    if any(True for _ in collateral):
+        raise TreasuryConfigError("the treasury hotkey has a miner collateral row")
+    return dict(
+        uid=uid,
+        validator_permit=facts.validator_permit[uid],
+        own_stake_rao=facts.total_stake[uid].rao,
+        auto_stake_destination=auto_stake,
+        registered_uids=len(facts.hotkeys),
+        permit_slots=facts.max_validators,
+        permitted_uids=sum(permit is True for permit in facts.validator_permit),
+    )
+
+
+def _storage(
+    chain: bt.Subtensor, name: str, params: list[int | str], block: int
+) -> object:
+    return chain.query_module("SubtensorModule", name, params, block).value
 
 
 def _require_prepare_authority(

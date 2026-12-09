@@ -232,11 +232,15 @@ Keep the legacy burn commitment intact for older validators and fallback.
 2. **Before an activation or change,** confirm which validators submit key
    `2046`. Prepare the call with `update --network finney --netuid 30`, passing
    each one as `--upgraded-validator`; the tool refuses unless they hold more
-   than Kappa of active permitted stake. Check the reported recipient UID and
-   permit slots, then send the call data to the owner-key holder to sign.
+   than Kappa of active permitted stake, and unless custody auto-stakes to the
+   owner validator (UID 48) with collateral off. Check the reported recipient
+   UID and auto-stake destination, then send the call data to the owner-key
+   holder to sign.
 
 Use a dedicated registered hotkey, not a prediction miner or validator. It
-does not submit forecasts and has no score provenance. Confirm the
+does not submit forecasts, never sets weights, and has no score provenance.
+Outside stake may give it a permit; that doesn't stop routing, but one set or
+commit of weights does. Confirm the
 registration cost, immunity window, pruning exposure, and custody before
 disclosing the recipient and proposed split. Keep the treasury custody
 coldkey separate from the hotkey, the subnet owner coldkey, and every other
