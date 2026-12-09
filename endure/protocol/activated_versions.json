@@ -291,8 +291,8 @@
     }
   ],
   "current_lease": {
-    "authority_sha256": "67ed7625d77e08a474c2e4d9b8e63ab16cabedf10388e0b9b18b924e473d3d27",
-    "digest": "85af6942feeaac93b35c0ce5912e776f2b649025cb347f24bd4ae92a4c0c16be",
+    "authority_sha256": "1fc13fe26dbf44645f72a2e3a826bf7370b84b084fbe7924ab214ef24dede70b",
+    "digest": "e1fec3f6689b0bbf4732b2420ea3b01c02e30dcf7f8fc1a5c9b7774eda25b6c3",
     "holder": "feat/sn30-mainnet-owner-routing",
     "key": 2046
   },

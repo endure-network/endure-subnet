@@ -366,8 +366,9 @@ def recipient_voted(
     Registration sets each mechanism's ``LastUpdate`` to the registration
     block. Every later set or commit (direct, delegated, CR2 or CR4) writes
     the UID's weight row or moves ``LastUpdate``, and a commit stays queued
-    until it is revealed or expires. A runtime that cannot show all four
-    facts counts as a vote, so the record falls back to the legacy split.
+    until it is revealed or expires. Evidence that cannot show all four facts
+    (an unsupported runtime or malformed history) counts as a vote, so the
+    record falls back to the legacy split instead of blocking emission.
     """
     try:
         count = _storage_int(chain, "MechanismCountCurrent", [netuid], block)
@@ -380,6 +381,8 @@ def recipient_voted(
             or _commit_queued(chain, index, hotkey, block)
             for index in indices
         )
+    except TreasurySnapshotError:
+        return True
     except (ValueError, NotImplementedError, SubstrateRequestException) as error:
         if _unsupported(error):
             return True

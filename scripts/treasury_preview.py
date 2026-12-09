@@ -313,8 +313,8 @@ def _recipient_preflight(
         )
     if recipient_voted(chain, netuid, uid, destination.hotkey, block):
         raise TreasuryConfigError(
-            "the treasury hotkey has set or committed weights; validators never "
-            "pay a recipient that has voted"
+            "the treasury hotkey has set or committed weights, or the chain "
+            "can't show it hasn't; validators never pay such a recipient"
         )
     auto_stake = _storage(
         chain, "AutoStakeDestination", [destination.coldkey, netuid], block

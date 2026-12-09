@@ -33,8 +33,8 @@ hotkey must also have no `WeightCommits` or `TimelockedWeightCommits` entry.
 Registration sets `LastUpdate` to the registration block. Every later set or
 commit (direct, delegated, CR2 or CR4) writes the row or moves `LastUpdate`. A
 commit stays queued until it is revealed or expires. If any fact shows a vote,
-or the runtime can't show all four, the vote uses the legacy split with status
-`recipient_ineligible`. Only finalized state counts, so a recipient's vote takes
+or the chain can't show all four (an unsupported runtime or malformed
+evidence), the vote uses the legacy split with status `recipient_ineligible`. Only finalized state counts, so a recipient's vote takes
 effect at the first planned vote after it finalizes.
 
 ## Configuration and precedence
@@ -61,9 +61,8 @@ legacy split. Missing, revoked, malformed, unsupported, or provably ineligible
 records use the legacy plan and report why. An unreadable channel blocks with
 `treasury_config_unavailable`. A record written after its finalized snapshot,
 or missing chain custody for a positive earned UID at planning or a paid UID
-at submission, blocks with `treasury_snapshot_inconsistent`, as does malformed
-recipient weight evidence. With no
-eligible positive score (including voter-only scores), skip the treasury read
+at submission, blocks with `treasury_snapshot_inconsistent`. With no eligible
+positive score (including voter-only scores), skip the treasury read
 and preserve the legacy vote. If a valid split loses a positive bucket in u16
 encoding, use the whole legacy split with status `unencodable`; don't move the
 lost weight between buckets. An invalid prepared vector still blocks before

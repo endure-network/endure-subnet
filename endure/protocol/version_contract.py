@@ -10,7 +10,7 @@ so constants cannot drift outside the contract again.
 from pathlib import Path
 
 ACTIVATED_VERSION_REGISTRY_DIGEST = (
-    "6ab178abed0117c6f817f53edc804920972e203d845736ee227ebe2efc3bb184"
+    "0a7563d29a37988fa7b2fdf481d81956ee075a9f75840cdc8c3fdf24e3bb75ae"
 )
 ACTIVATED_VERSION_HISTORY_DIGEST = (
     "548e8bcd146de07d0001ac2d4349a3ddceda5ede288f96a537a976cc1e62e5de"
@@ -208,5 +208,5 @@ PREVIOUS_VERSION_DIGEST = (
 # route.
 CURRENT_VERSION_KEY = 2046
 CURRENT_VERSION_DIGEST = (
-    "85af6942feeaac93b35c0ce5912e776f2b649025cb347f24bd4ae92a4c0c16be"
+    "e1fec3f6689b0bbf4732b2420ea3b01c02e30dcf7f8fc1a5c9b7774eda25b6c3"
 )

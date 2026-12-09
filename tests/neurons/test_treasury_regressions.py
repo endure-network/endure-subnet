@@ -88,13 +88,15 @@ def test_recipient_ineligibility_is_distinct_from_unknown_chain_facts(
 
     validator.set_weights()
 
-    if problem in ("custody_missing", "history_malformed"):
+    if problem == "custody_missing":
         assert not chain.submissions
         assert validator._emission_blocked_reason == "treasury_snapshot_inconsistent"
     else:
         assert chain.submissions == [EARNED]
         assert validator._emission_allocation["config_status"] == (
-            "recipient_ineligible" if problem == "voted" else "owner_changed"
+            "recipient_ineligible"
+            if problem in ("voted", "history_malformed")
+            else "owner_changed"
         )
 
 

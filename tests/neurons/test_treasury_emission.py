@@ -384,17 +384,39 @@ def test_another_validators_commit_does_not_make_the_recipient_a_voter(
     assert chain.submissions == [ROUTED_8000]
 
 
-@pytest.mark.parametrize("problem", ["second_mechanism_vote", "unsupported_runtime"])
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "second_mechanism_vote",
+        "unsupported_runtime",
+        "malformed_last_update",
+        "malformed_cr2",
+        "malformed_cr4_queue",
+        "malformed_cr4_entry",
+        "unsupported_mechanism_count",
+    ],
+)
 def test_unproven_history_on_any_mechanism_returns_to_the_legacy_vote(
     storage: Storage, mock_validator_config: bt.Config, enabled: None, problem: str
 ) -> None:
     chain = TreasuryReplayChain(storage)
     record_resolved_scores(storage, chain)
     validator = _start(chain, mock_validator_config)
+    history = chain.histories[0]
     if problem == "second_mechanism_vote":
         chain.histories.append({**never_voted(chain.registered_at), "LastUpdate": 950})
-    else:
+    elif problem == "unsupported_runtime":
         chain.missing_storage = "TimelockedWeightCommits"
+    elif problem == "malformed_last_update":
+        history["LastUpdate"] = "900"
+    elif problem == "malformed_cr2":
+        history["WeightCommits"] = "0x"
+    elif problem == "malformed_cr4_queue":
+        history["TimelockedWeightCommits"] = 7
+    elif problem == "malformed_cr4_entry":
+        history["TimelockedWeightCommits"] = [()]
+    else:
+        chain.histories.extend(never_voted(chain.registered_at) for _ in range(16))
     chain.finalize(chain.update_text(200, 8000))
 
     validator.set_weights()
