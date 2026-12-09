@@ -166,8 +166,12 @@ python -m scripts.verify_treasury_rehearsal rehearsal.json \
   --treasury-hotkey "$TREASURY_ACCOUNT_ID" --custody-owner "$CUSTODY_ACCOUNT_ID"
 ```
 
-For a local rehearsal, also pass `--local-genesis` with its independently
-recorded hash. Keep the finalized RPC records and events for review: the
+Include the complete finalized UID/hotkey snapshot for each measured epoch;
+the checker uses its size for the rounding bound and rejects active candidate
+self-weight. Public testnet validation requires finalized chain commit/reveal
+(CR4) in every window. For a local rehearsal, also pass `--local-genesis`
+with its independently recorded hash; a pass there does not qualify public
+testnet. Keep the finalized RPC records and events for review: the
 checker validates recorded values, not chain provenance independently.
 
 ## Run a miner
