@@ -97,6 +97,83 @@ only public validator HTTP endpoint. Miner transport still discovers validator
 axons from the netuid-504 metagraph; the HTTPS endpoint is for consumers and
 operator checks, not commit/reveal delivery.
 
+## Treasury routing rehearsal
+
+Use the [treasury candidate on key `2046`](specs/2026-11-30-treasury-emission-routing.md#activation-and-rollback-gate).
+After release approval, promote the qualified revision through the normal
+[`develop` to `staging` flow](running_on_staging.md). Use only test accounts.
+Do not manually deploy the worktree or promote this testnet candidate to
+mainnet.
+
+For an isolated local rehearsal, use a runtime with `ChannelCommitmentOf`,
+`ChannelReservePayerOf`, and `Commitments.set_commitment_to`. Add
+`--endure.devnet_owner_vote --endure.devnet_treasury_routing` to the candidate
+validator on the local endpoint only. The older pinned CI image does not
+exercise treasury dispatch. Use real chain commit/reveal where available;
+mark direct weights separately and repeat with commit/reveal on testnet.
+
+Before publishing, register a dedicated treasury hotkey under the designated
+test custody coldkey, not the subnet owner coldkey. Don't use it for forecasts,
+validation, or delegation. Verify the registration and stake position, and
+check that collateral locks and auto-staking won't obscure the credit. If
+custody uses a multisig, check its spending quorum separately during treasury
+setup. This rehearsal does not require or authorize a transfer.
+Use the [unsigned owner tool](specs/2026-11-30-treasury-emission-routing.md#operator-preview)
+to read back the owner and channel and prepare each update or revoke. The
+authorized test owner signs separately after checking the chain, call, and fee.
+
+1. **Legacy baseline:** run one key `2046` validator with current key `2046`
+   miners until it has positive eligible scores. Keep the channel absent or
+   revoked and the legacy burn at 9,800 bps. Confirm finalized weights for
+   `200/9800/0` in earned/burn/treasury order. Record the starting Alpha stake.
+2. **Activate:** finalize `200` earned and `9800` treasury. Record the
+   candidate's `200/0/9800` targets, then its finalized row and the treasury
+   credit. Compare clipping and eventual incentives rather than assuming
+   proportional payouts.
+3. **Update without restart:** finalize `200` earned and `8000` treasury. On
+   the same candidate process, confirm targets `200/1800/8000`, the finalized
+   row, and another treasury stake credit.
+4. **Revoke and drain:** finalize a revoke. Track pending candidate commits
+   through reveal or expiry; wait until treasury rows are replaced or no longer
+   eligible. Confirm the legacy split and a subsequent finalized epoch without
+   a treasury incentive credit. A revoke doesn't reverse a settled payout.
+
+Capture four finalized observation windows from the same validator process;
+record the revoke as a separate event before the post-drain window. Pin the
+chain genesis, runtime spec, blocks, exact source revision and image digest,
+content revision, owner policy, confirmed weight intents, and actual weight
+rows with recipient UIDs. Mark direct weights separately from chain
+commit/reveal. Record outside validators only if observed, with effective
+active stake where available. Do not start a second miner fleet or infer
+compatibility or payout behavior from unobserved validators.
+
+Retain finalized incentives, withholding, and the credit and balance delta
+for the exact `(netuid, treasury hotkey, custody coldkey)` position. Exclude
+unrelated stake changes. Use `treasury_preview read --at-block <finalized-height>
+--position-hotkey <hotkey> --position-coldkey <custody-coldkey>` with the same
+network and netuid for before/after balances in integer Alpha rao. Run the
+[staging soak gate](running_on_staging.md#testnet-soak-gate) on the exact
+candidate revision. Mock outputs or prepared weights alone don't qualify it.
+
+Run `python -m scripts.verify_treasury_rehearsal --schema` for the evidence
+format. From the approved checkout, pass the independently recorded source SHA,
+image digest, content revision, and designated public account IDs (32-byte `0x` hex):
+
+```bash
+python -m scripts.verify_treasury_rehearsal rehearsal.json \
+  --expected-source-sha "$SOURCE_SHA" --expected-image-digest "$IMAGE_DIGEST" \
+  --expected-content-revision "$(python -m scripts.content_revision)" \
+  --treasury-hotkey "$TREASURY_ACCOUNT_ID" --custody-owner "$CUSTODY_ACCOUNT_ID"
+```
+
+Include the complete finalized UID/hotkey snapshot for each measured epoch;
+the checker uses its size for the rounding bound and rejects active candidate
+self-weight. Public testnet validation requires finalized chain commit/reveal
+(CR4) in every window. For a local rehearsal, also pass `--local-genesis`
+with its independently recorded hash; a pass there does not qualify public
+testnet. Keep the finalized RPC records and events for review: the
+checker validates recorded values, not chain provenance independently.
+
 ## Run a miner
 
 ```bash

@@ -533,15 +533,17 @@ class GatedSubtensor(bt.Subtensor):
         )
 
     def finalized_block(self) -> int:
+        return self.finalized_head()[0]
+
+    def finalized_head(self) -> tuple[int, str]:
         delegate = self._weight_evidence_delegate()
-        return int(
-            self._gate.call(
-                self._priority.get(),
-                lambda: delegate.substrate.get_block_number(
-                    delegate.substrate.get_chain_finalised_head()
-                ),
-                operation_name="finalized_block",
-            )
+
+        def read() -> tuple[int, str]:
+            block_hash = delegate.substrate.get_chain_finalised_head()
+            return int(delegate.substrate.get_block_number(block_hash)), block_hash
+
+        return self._gate.call(
+            self._priority.get(), read, operation_name="finalized_block"
         )
 
     def last_updates_at(self, *, netuid: int, block: int) -> tuple[int, ...]:
@@ -699,6 +701,7 @@ class GatedSubtensor(bt.Subtensor):
             "get_block_hash",
             "commit_reveal_enabled",
             "finalized_block",
+            "finalized_head",
             "last_updates_at",
             "weights_at",
             "hotkeys_at",

@@ -282,14 +282,20 @@
       "evidence_sha256": "4c128a8ffdd56ea0512585749fc23e7efb54e2eb1992a499a12d5cec0d0d32da",
       "key": 2044,
       "record_id": "activation-0047"
+    },
+    {
+      "digest": "933cf2b04ab774e8d8d1a0632790e15bacfd8fe332692fc24d3373eb75473e88",
+      "evidence_sha256": "e984bb934dce32292e386d7608f7584f6c254699ac232f0e9b2c28f06d8e8b67",
+      "key": 2045,
+      "record_id": "activation-0048"
     }
   ],
   "current_lease": {
-    "authority_sha256": "e8cdf9e89de9b68d1b8bda9686dd1d2fc989af0307136b98a7968f5c71b32be3",
-    "digest": "933cf2b04ab774e8d8d1a0632790e15bacfd8fe332692fc24d3373eb75473e88",
-    "holder": "feat/horizon-maturity-blend",
-    "key": 2045
+    "authority_sha256": "5ae5e379c956e0727eacf20f2dab39b9a8f4e239d2592c6ef9811b629df6cd86",
+    "digest": "55ad01ce6082359586131b990dff05a3214bb0c57418de05eae344e023c21a15",
+    "holder": "feat/treasury-emission-routing",
+    "key": 2046
   },
-  "previous_activation_id": "activation-0047",
+  "previous_activation_id": "activation-0048",
   "schema_version": 1
 }

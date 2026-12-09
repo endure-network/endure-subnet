@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Protocol key `2046` adds owner-authorized treasury routing on testnet, with
+  legacy voting until activation and no mainnet routing.
+
 ## v0.1.4 — archive resilience and horizon-maturity blend
 
 Protocol key `2045`; miners and validators must upgrade together. No

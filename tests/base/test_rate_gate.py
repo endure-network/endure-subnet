@@ -551,6 +551,7 @@ def test_gated_subtensor_reads_finalized_weight_evidence() -> None:
     assert subtensor.get_block_hash(0) == "hash-0"
     assert subtensor.commit_reveal_enabled(netuid=1) is True
     assert subtensor.finalized_block() == 90
+    assert subtensor.finalized_head() == (90, "finalized-hash")
     assert subtensor.last_updates_at(netuid=1, block=90) == (80,)
     assert subtensor.weights_at(netuid=1, block=90) == ((0, ((4, 65535),)),)
     assert subtensor.hotkeys_at(netuid=1, block=90) == (

@@ -345,3 +345,27 @@ Key `2045` ships as [`v0.1.4`](releases/v0.1.4.md). Miners and validators must
 upgrade together; the release does not raise the chain's weight-version floor.
 SN30's chain `weights_version` of `2040` accepts key-`2045` submissions
 unchanged.
+
+Key `2045` is recorded as `activation-0048`. It first appeared on the public
+first-parent staging lineage in commit
+`79177113e9a00cea825eea35de4b79f5b4c43993`; its source-bound receipt is
+`e984bb934dce32292e386d7608f7584f6c254699ac232f0e9b2c28f06d8e8b67`.
+The published `v0.1.4` images retain that assignment.
+
+Key `2046` is leased to [treasury routing](specs/2026-11-30-treasury-emission-routing.md)
+for the testnet candidate. Its watched-tree digest is
+`55ad01ce6082359586131b990dff05a3214bb0c57418de05eae344e023c21a15`.
+The public lease authority uses the following UTF-8 lines, each terminated by
+one LF, including the last:
+
+```text
+LEASE_AUTHORITY
+PREVIOUS_RECEIPT=e8cdf9e89de9b68d1b8bda9686dd1d2fc989af0307136b98a7968f5c71b32be3
+CURRENT_VERSION_KEY=2046
+CURRENT_VERSION_DIGEST=55ad01ce6082359586131b990dff05a3214bb0c57418de05eae344e023c21a15
+```
+
+SHA-256 yields
+`5ae5e379c956e0727eacf20f2dab39b9a8f4e239d2592c6ef9811b629df6cd86`.
+The lease does not activate routing or change the chain's weight-version floor.
+Follow the [testnet rehearsal](running_on_testnet.md#treasury-routing-rehearsal).
