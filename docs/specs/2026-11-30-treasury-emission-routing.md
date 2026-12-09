@@ -54,6 +54,12 @@ encoding, use the whole legacy split with status `unencodable`; don't move the
 lost weight between buckets. An invalid prepared vector still blocks before
 broadcast. Recheck named UIDs, owner identity, treasury custody, and permit
 status at submission.
+
+An absent or revoked treasury record needs no treasury recipient address.
+On a candidate fallback vote, check public custody at planning and submission
+for earned recipients that receive nonzero encoded weight. If it is unknown,
+skip that attempt with `treasury_snapshot_inconsistent`; the owner policy and
+the legacy split do not change.
 Finalized edits take effect on the next eligible attempt; an already prepared
 vote uses its observed record. Pending commits and reveals are not rewritten.
 
