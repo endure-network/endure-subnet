@@ -10,7 +10,7 @@ so constants cannot drift outside the contract again.
 from pathlib import Path
 
 ACTIVATED_VERSION_REGISTRY_DIGEST = (
-    "ec67a76e2601ae07da419158e9543d40a47ac2ef2fc8b39c434bdc268b58de07"
+    "04962c4010e44f184dc1fac34814938b091482bbbd192268a5bd5e3176aa5060"
 )
 ACTIVATED_VERSION_HISTORY_DIGEST = (
     "548e8bcd146de07d0001ac2d4349a3ddceda5ede288f96a537a976cc1e62e5de"
@@ -198,11 +198,14 @@ PREVIOUS_VERSION_DIGEST = (
 # 30d EMA by its maturity and holds back part of each (netuid, output) pair's
 # 5d score until its 30d record matures (blended_score, LONG_HORIZON_HOLD_BACK).
 # EMAs and pooling are unchanged.
-# 2046: testnet treasury routing (docs/specs/2026-11-30-treasury-emission-routing.md).
+# 2046: treasury routing (docs/specs/2026-11-30-treasury-emission-routing.md).
 # Watched policy binds the finalized record to the owner, checks recipient
 # eligibility and public custody, and validates the three-way encoded vote.
-# No valid active record means legacy allocation. No mainnet routing.
+# It reads the channel only on testnet subnet 504 and on mainnet SN30 under the
+# pinned owner hotkey and the mainnet serving stage (treasury_release). No
+# valid active record means legacy allocation, so a deployment alone does not
+# route.
 CURRENT_VERSION_KEY = 2046
 CURRENT_VERSION_DIGEST = (
-    "55ad01ce6082359586131b990dff05a3214bb0c57418de05eae344e023c21a15"
+    "182581cc42ae1bb423c67099a0d16abd3712ff02845813746d11797784366154"
 )

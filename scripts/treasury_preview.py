@@ -26,6 +26,7 @@ from endure.runtime.treasury_config import (
     TreasuryConfig,
     TreasuryConfigError,
     TreasuryDestination,
+    TreasuryMetagraph,
     TreasuryReadError,
     TreasuryRecord,
     TreasuryShares,
@@ -40,6 +41,10 @@ from endure.utils.logging import safe_error
 
 _MECHANISM_INDEX_STRIDE = 4096
 _GENESIS = re.compile(r"0x[0-9a-f]{64}")
+_U16_MAX = 65_535
+# Netuid, owner keys, block, Kappa, MaxValidators, hotkeys, coldkeys, Active,
+# ValidatorPermit and TotalStake at the finalized head.
+_VALIDATOR_FACT_INDICES = [0, 5, 6, 7, 23, 29, 52, 53, 56, 57, 69]
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -50,6 +55,9 @@ def _parser() -> argparse.ArgumentParser:
     read.add_argument("--at-block", type=int, help="historical finalized block height")
     read.add_argument("--position-hotkey", help="report Alpha stake for this position")
     read.add_argument("--position-coldkey", help="coldkey that owns the position")
+    preflight = commands.add_parser(
+        "preflight", help="check that a new deployment starts on the legacy split"
+    )
     update = commands.add_parser(
         "update", help="prepare unsigned set_commitment_to data"
     )
@@ -57,7 +65,7 @@ def _parser() -> argparse.ArgumentParser:
     for command in (preview, update):
         command.add_argument("--earned-bps", type=int, required=True)
         command.add_argument("--treasury-bps", type=int, required=True)
-    for command in (read, update, revoke):
+    for command in (read, preflight, update, revoke):
         command.add_argument("--network", required=True)
         command.add_argument("--netuid", type=int, required=True)
     for command in (update, revoke):
@@ -69,6 +77,13 @@ def _parser() -> argparse.ArgumentParser:
         )
     update.add_argument("--treasury-hotkey")
     update.add_argument("--custody-coldkey")
+    update.add_argument(
+        "--upgraded-validator",
+        action="append",
+        default=[],
+        metavar="HOTKEY",
+        help="validator hotkey whose latest weights carry this protocol key; repeatable",
+    )
     return parser
 
 
@@ -142,31 +157,22 @@ def _at_finalized_head(
     )
     if args.action == "read":
         report.update(_read_details(chain, args, record))
+    elif args.action == "preflight":
+        _require_owner_authority(genesis, snapshot)
+        _require_deployable(record)
+        report["deployment_vote"] = "legacy"
     else:
-        if genesis == MAINNET_GENESIS_HASH and owner_hotkey != SN30_OWNER_HOTKEY:
-            raise TreasuryConfigError(
-                "finalized owner hotkey does not match the pinned mainnet owner"
-            )
+        _require_owner_authority(genesis, snapshot)
         if args.signer_coldkey != owner_coldkey:
             raise TreasuryConfigError(
                 "the proposed signer is not the finalized subnet owner coldkey"
-            )
-        if not owner_controls_hotkey(snapshot):
-            raise TreasuryConfigError(
-                "the subnet owner coldkey must own the registered owner hotkey"
             )
         if record.status == "unsupported":
             raise TreasuryReadError(
                 "the finalized runtime has no supported treasury channel"
             )
-        if (
-            config is not None
-            and config.destination is not None
-            and treasury_uid(record.snapshot, config.destination) is None
-        ):
-            raise TreasuryConfigError(
-                "treasury recipient is not eligible at the finalized head"
-            )
+        if config is not None:
+            report.update(_update_preflight(chain, args, record, config))
         payload = (
             revoke_payload(owner_hotkey, owner_coldkey)
             if config is None
@@ -201,23 +207,113 @@ def _at_finalized_head(
     print(json.dumps(report, indent=2))
 
 
+def _require_owner_authority(genesis: str, snapshot: TreasuryMetagraph) -> None:
+    if genesis == MAINNET_GENESIS_HASH and snapshot.owner_hotkey != SN30_OWNER_HOTKEY:
+        raise TreasuryConfigError(
+            "finalized owner hotkey does not match the pinned mainnet owner"
+        )
+    if not owner_controls_hotkey(snapshot):
+        raise TreasuryConfigError(
+            "the subnet owner coldkey must own the registered owner hotkey"
+        )
+
+
+def _require_deployable(record: TreasuryRecord) -> None:
+    """A new deployment must start on the legacy split, not an old record."""
+    if record.status == "unsupported":
+        raise TreasuryReadError(
+            "the finalized runtime has no supported treasury channel"
+        )
+    if record.status not in ("absent", "revoked"):
+        raise TreasuryConfigError(
+            f"unexpected preexisting owner record ({record.status}); "
+            "revoke it before deploying"
+        )
+
+
+def _update_preflight(
+    chain: bt.Subtensor,
+    args: argparse.Namespace,
+    record: TreasuryRecord,
+    config: TreasuryConfig,
+) -> dict[str, object]:
+    """Check the recipient and the declared validator upgrade at the same head."""
+    block = record.snapshot.block
+    facts = chain.get_metagraph_info(
+        args.netuid, selected_indices=_VALIDATOR_FACT_INDICES, block=block
+    )
+    if facts is None or facts.block != block:
+        raise TreasuryReadError("missing finalized validator facts")
+    hotkeys = facts.hotkeys
+    vectors = (facts.coldkeys, facts.validator_permit, facts.active, facts.total_stake)
+    kappa = facts.kappa
+    if (
+        not hotkeys
+        or list(hotkeys) != list(record.snapshot.hotkeys)
+        or any(vector is None or len(vector) != len(hotkeys) for vector in vectors)
+        or not isinstance(kappa, int)
+        or not 0 < kappa <= _U16_MAX
+    ):
+        raise TreasuryReadError("incomplete finalized validator stake evidence")
+    report: dict[str, object] = {}
+    if (destination := config.destination) is not None:
+        uid = treasury_uid(record.snapshot, destination)
+        if uid is None:
+            raise TreasuryConfigError(
+                "treasury recipient is not eligible at the finalized head"
+            )
+        owned = [
+            hotkey
+            for hotkey, coldkey in zip(hotkeys, facts.coldkeys, strict=True)
+            if coldkey == destination.coldkey
+        ]
+        if owned != [destination.hotkey]:
+            raise TreasuryConfigError(
+                "the custody coldkey must own only the treasury hotkey on this subnet"
+            )
+        report["recipient"] = dict(
+            uid=uid,
+            registered_uids=len(hotkeys),
+            permit_slots=facts.max_validators,
+            permitted_uids=sum(permit is True for permit in facts.validator_permit),
+        )
+    voters = {
+        hotkey: facts.total_stake[uid].rao
+        for uid, hotkey in enumerate(hotkeys)
+        if facts.validator_permit[uid] is True and facts.active[uid] is True
+    }
+    declared = tuple(dict.fromkeys(args.upgraded_validator))
+    upgraded = sum(voters.get(hotkey, 0) for hotkey in declared)
+    total = sum(voters.values())
+    report["upgrade"] = dict(
+        evidence="declared versions, finalized stake",
+        kappa_u16=kappa,
+        declared_validators=list(declared),
+        not_active_permitted=[hotkey for hotkey in declared if hotkey not in voters],
+        declared_stake_rao=upgraded,
+        active_permitted_stake_rao=total,
+    )
+    if upgraded * _U16_MAX <= kappa * total:
+        raise TreasuryConfigError(
+            "declared upgraded validators do not hold more than Kappa of "
+            f"active permitted stake ({upgraded} of {total} rao)"
+        )
+    return report
+
+
 def _require_prepare_authority(
     endpoint: str, args: argparse.Namespace, genesis: str
 ) -> None:
-    if args.action != "update":
-        if (
-            args.action == "revoke"
-            and genesis == MAINNET_GENESIS_HASH
-            and args.netuid != SN30_NETUID
-        ):
-            raise TreasuryConfigError(
-                f"mainnet treasury revocation is scoped to netuid {SN30_NETUID}"
-            )
+    if args.action == "read":
         return
     if genesis == MAINNET_GENESIS_HASH:
-        raise TreasuryConfigError(
-            "unsigned treasury updates are not supported on mainnet"
-        )
+        if args.netuid != SN30_NETUID:
+            raise TreasuryConfigError(
+                f"mainnet treasury {args.action} is scoped to netuid {SN30_NETUID}"
+            )
+        return
+    if args.action == "revoke":
+        return
     if genesis == TESTNET_GENESIS_HASH and args.netuid == TREASURY_TESTNET_NETUID:
         return
     if (
@@ -228,7 +324,8 @@ def _require_prepare_authority(
     ):
         return
     raise TreasuryConfigError(
-        "unsigned treasury updates require testnet subnet 504 or an isolated local chain"
+        f"treasury {args.action} requires mainnet subnet {SN30_NETUID}, "
+        f"testnet subnet {TREASURY_TESTNET_NETUID} or an isolated local chain"
     )
 
 

@@ -7,9 +7,11 @@ from unittest.mock import Mock
 
 import pytest
 from async_substrate_interface import SubstrateInterface
+from async_substrate_interface.errors import StorageFunctionNotFound
 from async_substrate_interface.types import Runtime
 from async_substrate_interface.utils.hasher import two_x64_concat, xxh128
 from async_substrate_interface.utils.storage import StorageKey
+from bittensor.utils.balance import Balance
 from scalecodec import ScaleBytes
 from scalecodec.base import ScaleType
 from scalecodec.utils.ss58 import ss58_decode, ss58_encode
@@ -27,6 +29,10 @@ OWNER: Final = SN30_OWNER_HOTKEY
 COLD: Final = ss58_encode("22" * 32, 42)
 RECIPIENT: Final = ss58_encode("33" * 32, 42)
 CUSTODY: Final = ss58_encode("44" * 32, 42)
+VALIDATOR: Final = ss58_encode("55" * 32, 42)
+PEER: Final = ss58_encode("66" * 32, 42)
+VALIDATOR_COLD: Final = ss58_encode("77" * 32, 42)
+PEER_COLD: Final = ss58_encode("88" * 32, 42)
 BLOCK: Final = 7_654_321
 HEAD: Final = "0x" + "ab" * 32
 BURN_LIMIT: Final = 4_294_967_301
@@ -40,10 +46,17 @@ REVOKED: Final = f"{OWNER_PAIR}:revoke"
 class Snapshot:
     owner_hotkey: str = OWNER
     owner_coldkey: str = COLD
-    hotkeys: tuple[str, ...] = (OWNER, RECIPIENT)
-    coldkeys: tuple[str, ...] = (COLD, CUSTODY)
-    validator_permit: tuple[bool, ...] = (False, False)
+    hotkeys: tuple[str, ...] = (OWNER, RECIPIENT, VALIDATOR, PEER)
+    coldkeys: tuple[str, ...] = (COLD, CUSTODY, VALIDATOR_COLD, PEER_COLD)
+    validator_permit: tuple[bool, ...] = (False, False, True, True)
     block: int = BLOCK
+    # Kappa 0.5 as u16; the validator holds 60% of active permitted stake.
+    kappa: int = 32_767
+    max_validators: int = 64
+    active: tuple[bool, ...] = (True, False, True, True)
+    total_stake: tuple[Balance, ...] = tuple(
+        Balance.from_rao(rao) for rao in (900, 0, 600, 400)
+    )
 
 
 def _info_bytes(payload: str) -> bytes:
@@ -196,8 +209,10 @@ def _args(action: str, netuid: int = 504, *, network: str = "test") -> list[str]
             RECIPIENT,
             "--custody-coldkey",
             CUSTODY,
+            "--upgraded-validator",
+            VALIDATOR,
         ]
-    if action != "read":
+    if action not in ("read", "preflight"):
         args += ["--max-burn-rao", str(BURN_LIMIT)]
     return args
 
@@ -384,16 +399,21 @@ def test_write_requires_a_public_signer_argument(action: str) -> None:
     ("signer", "snapshot"),
     [
         pytest.param(CUSTODY, Snapshot(), id="wrong-signer"),
-        pytest.param(COLD, Snapshot(coldkeys=(CUSTODY, CUSTODY)), id="owner-not-owned"),
         pytest.param(
-            COLD, Snapshot(hotkeys=(COLD, RECIPIENT)), id="owner-not-registered"
+            COLD,
+            Snapshot(coldkeys=(CUSTODY, CUSTODY, VALIDATOR_COLD, PEER_COLD)),
+            id="owner-not-owned",
+        ),
+        pytest.param(
+            COLD,
+            Snapshot(hotkeys=(COLD, RECIPIENT, VALIDATOR, PEER)),
+            id="owner-not-registered",
         ),
         pytest.param(
             COLD,
             Snapshot(
-                hotkeys=(OWNER, RECIPIENT, OWNER),
-                coldkeys=(COLD, CUSTODY, COLD),
-                validator_permit=(False, False, False),
+                hotkeys=(OWNER, RECIPIENT, VALIDATOR, OWNER),
+                coldkeys=(COLD, CUSTODY, VALIDATOR_COLD, COLD),
             ),
             id="duplicate-owner",
         ),
@@ -419,7 +439,9 @@ def test_write_refuses_mismatched_finalized_authority_before_composition(
 @pytest.mark.parametrize(
     ("genesis", "netuid", "endpoint", "allowed"),
     [
-        (MAINNET_GENESIS_HASH, 30, "ws://127.0.0.1:9944", False),
+        (MAINNET_GENESIS_HASH, 30, "wss://entrypoint-finney.opentensor.ai:443", True),
+        (MAINNET_GENESIS_HASH, 31, "wss://entrypoint-finney.opentensor.ai:443", False),
+        (MAINNET_GENESIS_HASH, 504, "ws://127.0.0.1:9944", False),
         (TESTNET_GENESIS_HASH, 503, "ws://127.0.0.1:9944", False),
         (HEAD, 30, "wss://unrecognized.example", False),
         ("0x", 30, "ws://127.0.0.1:9944", False),
@@ -443,7 +465,7 @@ def test_update_uses_observed_genesis_and_actual_endpoint(
         assert result == 0
         assert json.loads(captured.out)["netuid"] == netuid
     else:
-        assert result == 1 and "unsigned treasury updates" in captured.err
+        assert result == 1 and "treasury update" in captured.err
         connect.return_value.substrate.compose_call.assert_not_called()
 
 
@@ -462,7 +484,9 @@ def test_mainnet_read_is_available_but_revoke_requires_the_pinned_owner_and_subn
     owner: str,
     allowed: bool,
 ) -> None:
-    snapshot = replace(Snapshot(), owner_hotkey=owner, hotkeys=(owner, RECIPIENT))
+    snapshot = replace(
+        Snapshot(), owner_hotkey=owner, hotkeys=(owner, *Snapshot().hotkeys[1:])
+    )
     connect = _offline_connection(
         runtime,
         FinalizedState(snapshot=snapshot, netuid=netuid, genesis=MAINNET_GENESIS_HASH),
@@ -476,3 +500,229 @@ def test_mainnet_read_is_available_but_revoke_requires_the_pinned_owner_and_subn
     else:
         assert "mainnet" in capsys.readouterr().err
         connect.return_value.substrate.compose_call.assert_not_called()
+
+
+def _mainnet(
+    snapshot: Snapshot = Snapshot(), payload: str | None = None
+) -> FinalizedState:
+    return FinalizedState(
+        snapshot=snapshot,
+        payload=payload,
+        netuid=30,
+        genesis=MAINNET_GENESIS_HASH,
+        endpoint="wss://entrypoint-finney.opentensor.ai:443",
+    )
+
+
+def _mainnet_update(*extra: str) -> list[str]:
+    return [*_args("update", 30, network="finney"), "--signer-coldkey", COLD, *extra]
+
+
+def test_mainnet_update_binds_the_pinned_owner_on_subnet_30(
+    runtime: Runtime, capsys: pytest.CaptureFixture[str]
+) -> None:
+    connect = _offline_connection(runtime, _mainnet())
+
+    assert main(_mainnet_update(), connect=connect) == 0
+
+    report = json.loads(capsys.readouterr().out)
+    assert (report["genesis"], report["netuid"], report["status"]) == (
+        MAINNET_GENESIS_HASH,
+        30,
+        "absent",
+    )
+    assert report["payload"] == PROPOSED and report["broadcast"] is False
+    assert report["recipient"] == {
+        "uid": 1,
+        "registered_uids": 4,
+        "permit_slots": 64,
+        "permitted_uids": 2,
+    }
+    assert report["upgrade"] == {
+        "evidence": "declared versions, finalized stake",
+        "kappa_u16": 32_767,
+        "declared_validators": [VALIDATOR],
+        "not_active_permitted": [],
+        "declared_stake_rao": 600,
+        "active_permitted_stake_rao": 1000,
+    }
+    call = runtime.runtime_config.create_scale_object(
+        "Call", data=ScaleBytes(report["unsigned_call"]), metadata=runtime.metadata
+    ).decode(check_remaining=True)
+    args = {arg["name"]: arg["value"] for arg in call["call_args"]}
+    assert (args["netuid"], args["channel"], args["hotkey"]) == (30, 228, OWNER)
+
+
+@pytest.mark.parametrize(
+    ("snapshot", "declared", "error"),
+    [
+        pytest.param(
+            replace(
+                Snapshot(),
+                owner_hotkey=PEER,
+                hotkeys=(PEER, RECIPIENT, VALIDATOR, OWNER),
+            ),
+            (VALIDATOR,),
+            "pinned mainnet owner",
+            id="unpinned-owner",
+        ),
+        pytest.param(Snapshot(), (), "more than Kappa", id="no-declared-upgrade"),
+        pytest.param(Snapshot(), (PEER,), "more than Kappa", id="minority-upgrade"),
+        pytest.param(
+            replace(Snapshot(), active=(True, False, False, True)),
+            (VALIDATOR,),
+            "more than Kappa",
+            id="inactive-upgrade",
+        ),
+        pytest.param(
+            replace(
+                Snapshot(),
+                kappa=32_768,
+                total_stake=tuple(Balance.from_rao(r) for r in (0, 0, 500, 500)),
+            ),
+            (VALIDATOR,),
+            "more than Kappa",
+            id="exactly-half",
+        ),
+        pytest.param(
+            replace(Snapshot(), kappa=0), (VALIDATOR,), "stake evidence", id="no-kappa"
+        ),
+        pytest.param(
+            replace(Snapshot(), validator_permit=(False, True, True, True)),
+            (VALIDATOR,),
+            "not eligible",
+            id="permitted-recipient",
+        ),
+        pytest.param(
+            replace(Snapshot(), coldkeys=(COLD, CUSTODY, CUSTODY, PEER_COLD)),
+            (VALIDATOR,),
+            "only the treasury hotkey",
+            id="custody-owns-voter",
+        ),
+        pytest.param(
+            replace(
+                Snapshot(),
+                hotkeys=(OWNER, RECIPIENT, VALIDATOR, PEER, "5Extra"),
+                coldkeys=(COLD, CUSTODY, VALIDATOR_COLD, PEER_COLD, CUSTODY),
+                validator_permit=(False, False, True, True, False),
+                active=(True, False, True, True, False),
+                total_stake=tuple(Balance.from_rao(r) for r in (0, 0, 600, 400, 0)),
+            ),
+            (VALIDATOR,),
+            "only the treasury hotkey",
+            id="custody-owns-miner",
+        ),
+        pytest.param(
+            replace(Snapshot(), coldkeys=(COLD, COLD, VALIDATOR_COLD, PEER_COLD)),
+            (VALIDATOR,),
+            "not eligible",
+            id="owner-custody",
+        ),
+    ],
+)
+def test_mainnet_update_refuses_unsafe_owner_recipient_or_upgrade(
+    runtime: Runtime,
+    capsys: pytest.CaptureFixture[str],
+    snapshot: Snapshot,
+    declared: tuple[str, ...],
+    error: str,
+) -> None:
+    connect = _offline_connection(runtime, _mainnet(snapshot))
+    args = [
+        arg
+        for arg in _mainnet_update()
+        if arg not in ("--upgraded-validator", VALIDATOR)
+    ]
+    for hotkey in declared:
+        args += ["--upgraded-validator", hotkey]
+
+    assert main(args, connect=connect) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == "" and error in captured.err
+    connect.return_value.substrate.compose_call.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("payload", "payer", "allowed"),
+    [
+        pytest.param(None, COLD, True, id="absent"),
+        pytest.param(REVOKED, COLD, True, id="revoked"),
+        pytest.param(PUBLISHED, COLD, False, id="active"),
+        pytest.param(PUBLISHED, CUSTODY, False, id="owner-changed"),
+        pytest.param(PUBLISHED.replace(".v1:", ".v2:"), COLD, False, id="unknown"),
+        pytest.param(PUBLISHED.replace(RECIPIENT, "!" * 48), COLD, False, id="invalid"),
+    ],
+)
+@pytest.mark.parametrize("network", ["mainnet", "testnet"])
+def test_deploy_preflight_refuses_an_unexpected_preexisting_owner_record(
+    runtime: Runtime,
+    capsys: pytest.CaptureFixture[str],
+    payload: str | None,
+    payer: str,
+    allowed: bool,
+    network: str,
+) -> None:
+    state = (
+        replace(_mainnet(payload=payload), payer=payer)
+        if network == "mainnet"
+        else FinalizedState(payload=payload, payer=payer)
+    )
+    connect = _offline_connection(runtime, state)
+    netuid = 30 if network == "mainnet" else 504
+
+    result = main(_args("preflight", netuid), connect=connect)
+
+    captured = capsys.readouterr()
+    if allowed:
+        assert result == 0
+        assert json.loads(captured.out)["deployment_vote"] == "legacy"
+    else:
+        assert result == 1 and "unexpected preexisting owner record" in captured.err
+    connect.return_value.substrate.compose_call.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("state", "netuid", "error"),
+    [
+        pytest.param(_mainnet(), 31, "scoped to netuid 30", id="mainnet-other-subnet"),
+        pytest.param(
+            _mainnet(
+                replace(
+                    Snapshot(),
+                    owner_hotkey=PEER,
+                    hotkeys=(PEER, RECIPIENT, VALIDATOR, OWNER),
+                )
+            ),
+            30,
+            "pinned mainnet owner",
+            id="mainnet-unpinned-owner",
+        ),
+        pytest.param(
+            FinalizedState(netuid=503), 503, "testnet subnet 504", id="testnet-503"
+        ),
+    ],
+)
+def test_deploy_preflight_is_scoped_to_the_release_targets(
+    runtime: Runtime,
+    capsys: pytest.CaptureFixture[str],
+    state: FinalizedState,
+    netuid: int,
+    error: str,
+) -> None:
+    connect = _offline_connection(runtime, replace(state, netuid=netuid))
+
+    assert main(_args("preflight", netuid), connect=connect) == 1
+    assert error in capsys.readouterr().err
+
+
+def test_deploy_preflight_refuses_a_runtime_without_the_channel(
+    runtime: Runtime, capsys: pytest.CaptureFixture[str]
+) -> None:
+    connect = _offline_connection(runtime, _mainnet())
+    connect.return_value.query_module.side_effect = StorageFunctionNotFound(
+        "no channel storage"
+    )
+
+    assert main(_args("preflight", 30), connect=connect) == 1
+    assert "no supported treasury channel" in capsys.readouterr().err

@@ -1,7 +1,8 @@
 # Treasury routing for scored votes
 
-> **Status: dormant.** The `2046` candidate targets testnet. Its lease does not
-> deploy the candidate or activate routing.
+> **Status: dormant.** The `2046` candidate reads the channel on testnet `504`
+> and mainnet SN30. Neither its lease nor a deployment activates routing; only a
+> finalized owner record does.
 
 ## Vote allocation
 
@@ -21,6 +22,12 @@ owner's coldkey. The recipient must not be the owner, a permitted validator
 (including the voter), or a hotkey with a positive pre-pooling blended score.
 A prediction miner cannot qualify by rounding to zero. A UID alone
 never authorizes payment.
+
+Each epoch gives validator permits to the top `MaxValidators` UIDs by the
+runtime's effective stake. When every registered UID fits those slots, a
+treasury stake credit can give the recipient a permit at the next epoch. Its
+next vote then uses the legacy split with status `recipient_ineligible` while
+it holds the permit.
 
 ## Configuration and precedence
 
@@ -76,19 +83,38 @@ Neither targets nor encoded units are incentive receipts.
 Run the tool without a wallet. `update` and `revoke` produce unsigned SCALE
 call data and never sign or submit it. Pass the public address of the expected
 signer, the subnet owner coldkey that owns the registered owner hotkey.
-`update` only prepares calls for verified testnet subnet `504` or an isolated
-loopback chain. Mainnet SN30 reads and pinned-owner revocation remain available
-without enabling routing. `read` describes finalized policy, not whether any
-validator applies it. Check the fee, deposit, and channel burn before signing;
-`--max-burn-rao` is a limit, not a quote.
+`preflight` and `update` act only on mainnet SN30 under the pinned owner
+hotkey, testnet subnet `504`, or an isolated loopback chain; mainnet `revoke`
+is scoped to SN30 and its pinned owner. `read` describes finalized policy, not
+whether any validator applies it. Check the fee, deposit, and channel burn
+before signing; `--max-burn-rao` is a limit, not a quote.
+
+All checks use one finalized head:
+
+- **Deployment:** `preflight` passes only when the channel is absent or
+  revoked, so a new deployment votes the legacy split. Any other record,
+  including an invalid one, is unexpected: revoke it first.
+- **Recipient:** `update` requires an eligible recipient whose custody coldkey
+  owns no other registered hotkey on the subnet, so it is not also the owner, a
+  validator, or a miner. It reports the recipient UID, registered UIDs, permit
+  slots, and permitted UIDs.
+- **Upgrade:** `update` requires `--upgraded-validator` hotkeys holding more
+  than Kappa of the active permitted validator stake. Yuma clips each weight to
+  the level that more than Kappa of that stake supports, so an under-upgraded
+  split pays the treasury nothing and costs the upgraded validators trust. The
+  tool reads stake, permits, activity, and Kappa from the chain. Each declared
+  validator's protocol key is the operator's claim; establish it separately,
+  for example from the version key of its latest weights extrinsic.
 
 ```bash
 python -m scripts.treasury_preview preview --earned-bps 200 --treasury-bps 8000
 python -m scripts.treasury_preview read --network test --netuid 504
+python -m scripts.treasury_preview preflight --network test --netuid 504
 python -m scripts.treasury_preview update --network test --netuid 504 \
   --signer-coldkey "$OWNER_COLDKEY" \
   --earned-bps 200 --treasury-bps 8000 \
-  --treasury-hotkey "$TREASURY_HOTKEY" --custody-coldkey "$CUSTODY_COLDKEY"
+  --treasury-hotkey "$TREASURY_HOTKEY" --custody-coldkey "$CUSTODY_COLDKEY" \
+  --upgraded-validator "$VALIDATOR_HOTKEY"
 python -m scripts.treasury_preview revoke --network test --netuid 504 \
   --signer-coldkey "$OWNER_COLDKEY"
 ```
@@ -136,12 +162,15 @@ allocation, prepared-vote rechecks, and deployment policy. The validator and
 RPC adapters collect facts and invoke those rules. The lease is not an
 activation receipt.
 
-The `2046` candidate enables public channel reads only for served Alpha Risk on the
-verified testnet genesis, netuid `504`, with `--endure.serving_stage testnet`.
-Deploy with no active treasury record. The owner activates routing separately
-by finalizing a valid channel record; keep the legacy commitment intact. The
-rehearsal flag cannot enable routing on either public network. This candidate
-does not enable mainnet routing.
+The `2046` candidate enables public channel reads only for served Alpha Risk
+in two deployments: the verified testnet genesis with netuid `504` and
+`--endure.serving_stage testnet`, and the verified mainnet genesis with netuid
+`30`, the pinned owner hotkey, and `--endure.serving_stage mainnet`. One release
+artifact serves both. Deploy only after a passing `preflight`. The owner
+activates routing separately by finalizing a valid channel record; keep the
+legacy commitment intact. A finalized revoke returns the next vote to the
+legacy split without a restart. The rehearsal flag cannot enable routing on
+either public network.
 
 See the [testnet rehearsal](../running_on_testnet.md#treasury-routing-rehearsal)
 and the [custody and rollout notes](../running_on_mainnet.md#treasury-routing-candidate).

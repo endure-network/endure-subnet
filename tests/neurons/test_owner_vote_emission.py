@@ -116,8 +116,22 @@ class ReplayChain:
         return self.block
 
     def get_block_hash(self, block: int) -> str:
-        assert block == 0
-        return self.genesis
+        if block == 0:
+            return self.genesis
+        assert block == self.block
+        return self.finalized_head()[1]
+
+    def finalized_head(self) -> tuple[int, str]:
+        # The replay head is final and carries no treasury record, so a leased
+        # mainnet vote reads an absent channel and keeps the legacy split.
+        return self.block, f"0x{self.block:064x}"
+
+    def query_module(
+        self, module: str, name: str, params: list[int | str], block: int
+    ) -> SimpleNamespace:
+        assert (module, name) == ("Commitments", "ChannelCommitmentOf")
+        assert params == [self.netuid, self.owner_hotkey, 228] and block == self.block
+        return SimpleNamespace(value=None)
 
     def commit_reveal_enabled(self, *, netuid: int) -> bool:
         assert netuid == self.netuid

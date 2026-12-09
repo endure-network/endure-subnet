@@ -107,6 +107,11 @@ class MetagraphInfo:
     # Devnet cycle evidence only; Balance values are printed, never computed on.
     incentives: list[float]
     emission: list[object]
+    # Treasury update preflight: raw u16 Kappa and integer stake in rao.
+    kappa: int
+    max_validators: int
+    active: list[bool]
+    total_stake: list[_AlphaBalance]
 
 class Metagraph:
     n: Any

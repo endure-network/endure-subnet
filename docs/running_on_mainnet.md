@@ -215,16 +215,32 @@ operators:
 
 ### Treasury routing candidate
 
-**Not enabled on mainnet.** The key `2046` candidate targets the
-[testnet rehearsal](running_on_testnet.md#treasury-routing-rehearsal) only.
-Mainnet requires a separate release decision after qualification and soak.
+Key `2046` reads the owner's [treasury channel](specs/2026-11-30-treasury-emission-routing.md)
+on SN30 only under the pinned owner hotkey and `--endure.serving_stage mainnet`.
+Deploying it does not route: without a valid active record it votes the legacy
+split. A mainnet deployment still needs a separate release decision after the
+[testnet rehearsal](running_on_testnet.md#treasury-routing-rehearsal) and soak.
 Keep the legacy burn commitment intact for older validators and fallback.
+
+1. **Before deploying,** run the no-wallet `preflight` and require
+   `"deployment_vote": "legacy"`:
+
+   ```bash
+   python -m scripts.treasury_preview preflight --network finney --netuid 30
+   ```
+
+2. **Before an activation or change,** confirm which validators submit key
+   `2046`. Prepare the call with `update --network finney --netuid 30`, passing
+   each one as `--upgraded-validator`; the tool refuses unless they hold more
+   than Kappa of active permitted stake. Check the reported recipient UID and
+   permit slots, then send the call data to the owner-key holder to sign.
 
 Use a dedicated registered hotkey, not a prediction miner or validator. It
 does not submit forecasts and has no score provenance. Confirm the
 registration cost, immunity window, pruning exposure, and custody before
 disclosing the recipient and proposed split. Keep the treasury custody
-coldkey separate from the hotkey and from the subnet owner coldkey. Document
+coldkey separate from the hotkey, the subnet owner coldkey, and every other
+registered hotkey on the subnet. Document
 who can authorize unstaking, withdrawals, and changes to auto-staking. If the
 UID is pruned or either recipient key changes, revoke, verify legacy voting,
 and qualify the new registration and custody before publishing a replacement.

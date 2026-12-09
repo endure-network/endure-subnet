@@ -6,7 +6,8 @@
 > acknowledgement, on releases promoted to the `:prod` image channel after the
 > owner release decision ([running_on_mainnet.md](docs/running_on_mainnet.md)).
 > Published `v0.1.4` images use protocol key `2045`. This source tree prepares
-> key `2046` ([contract](endure/protocol/version_contract.py)) for testnet only.
+> key `2046` ([contract](endure/protocol/version_contract.py)) for testnet `504`
+> and mainnet SN30.
 > Miners and validators upgrade together within each environment.
 > Activated and retired leases are tracked in the [version registry](docs/protocol_versions.md).
 

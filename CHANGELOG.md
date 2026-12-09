@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-- Protocol key `2046` adds owner-authorized treasury routing on testnet, with
-  legacy voting until activation and no mainnet routing.
+- Protocol key `2046` adds owner-authorized treasury routing on testnet `504`
+  and mainnet SN30, with legacy voting until the owner activates it.
 
 ## v0.1.4 — archive resilience and horizon-maturity blend
 

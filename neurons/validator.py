@@ -1396,8 +1396,7 @@ class Validator(BaseValidatorNeuron):
                     )
                 )
             if (
-                network == "testnet"
-                and snapshot is not None
+                snapshot is not None
                 and plan_result.due
                 and treasury_deployment_enabled(
                     TreasuryDeployment(
@@ -1407,6 +1406,7 @@ class Validator(BaseValidatorNeuron):
                         owner_vote_network=network,
                         serving_stage=str(self.config.endure.serving_stage),
                         local_rehearsal=devnet_treasury_enabled(self.config),
+                        owner_hotkey=snapshot.owner_hotkey,
                     )
                 )
             ):

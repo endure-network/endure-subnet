@@ -102,8 +102,8 @@ operator checks, not commit/reveal delivery.
 Use the [treasury candidate on key `2046`](specs/2026-11-30-treasury-emission-routing.md#activation-and-rollback-gate).
 After release approval, promote the qualified revision through the normal
 [`develop` to `staging` flow](running_on_staging.md). Use only test accounts.
-Do not manually deploy the worktree or promote this testnet candidate to
-mainnet.
+Do not manually deploy the worktree. The same artifact can later serve mainnet
+SN30 only after its own [release decision](running_on_mainnet.md#treasury-routing-candidate).
 
 For an isolated local rehearsal, use a runtime with `ChannelCommitmentOf`,
 `ChannelReservePayerOf`, and `Commitments.set_commitment_to`. Add
@@ -119,8 +119,10 @@ check that collateral locks and auto-staking won't obscure the credit. If
 custody uses a multisig, check its spending quorum separately during treasury
 setup. This rehearsal does not require or authorize a transfer.
 Use the [unsigned owner tool](specs/2026-11-30-treasury-emission-routing.md#operator-preview)
-to read back the owner and channel and prepare each update or revoke. The
-authorized test owner signs separately after checking the chain, call, and fee.
+to read back the owner and channel and prepare each update or revoke. Run its
+`preflight` before deploying the candidate, and pass the candidate validator
+to each `update` as `--upgraded-validator`. The authorized test owner signs
+separately after checking the chain, call, and fee.
 
 1. **Legacy baseline:** run one key `2046` validator with current key `2046`
    miners until it has positive eligible scores. Keep the channel absent or
@@ -129,7 +131,10 @@ authorized test owner signs separately after checking the chain, call, and fee.
 2. **Activate:** finalize `200` earned and `9800` treasury. Record the
    candidate's `200/0/9800` targets, then its finalized row and the treasury
    credit. Compare clipping and eventual incentives rather than assuming
-   proportional payouts.
+   proportional payouts. After the credit, read the recipient's validator
+   permit at the next epoch; a permit makes later votes legacy
+   (`recipient_ineligible`), and the rehearsal then does not qualify
+   recurring routing.
 3. **Update without restart:** finalize `200` earned and `8000` treasury. On
    the same candidate process, confirm targets `200/1800/8000`, the finalized
    row, and another treasury stake credit.

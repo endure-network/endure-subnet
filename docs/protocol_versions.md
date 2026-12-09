@@ -353,8 +353,8 @@ first-parent staging lineage in commit
 The published `v0.1.4` images retain that assignment.
 
 Key `2046` is leased to [treasury routing](specs/2026-11-30-treasury-emission-routing.md)
-for the testnet candidate. Its watched-tree digest is
-`55ad01ce6082359586131b990dff05a3214bb0c57418de05eae344e023c21a15`.
+for testnet subnet `504` and mainnet SN30. Its watched-tree digest is
+`182581cc42ae1bb423c67099a0d16abd3712ff02845813746d11797784366154`.
 The public lease authority uses the following UTF-8 lines, each terminated by
 one LF, including the last:
 
@@ -362,10 +362,10 @@ one LF, including the last:
 LEASE_AUTHORITY
 PREVIOUS_RECEIPT=e8cdf9e89de9b68d1b8bda9686dd1d2fc989af0307136b98a7968f5c71b32be3
 CURRENT_VERSION_KEY=2046
-CURRENT_VERSION_DIGEST=55ad01ce6082359586131b990dff05a3214bb0c57418de05eae344e023c21a15
+CURRENT_VERSION_DIGEST=182581cc42ae1bb423c67099a0d16abd3712ff02845813746d11797784366154
 ```
 
 SHA-256 yields
-`5ae5e379c956e0727eacf20f2dab39b9a8f4e239d2592c6ef9811b629df6cd86`.
+`abae81f488fa584147d14832d8d1fc69dd66167b5cc1f312b0d72ca1139145f0`.
 The lease does not activate routing or change the chain's weight-version floor.
 Follow the [testnet rehearsal](running_on_testnet.md#treasury-routing-rehearsal).
