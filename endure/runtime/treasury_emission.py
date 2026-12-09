@@ -158,6 +158,18 @@ def allocate_treasury_vote(
     legacy: EmissionPlan, vote: TreasuryVoteInputs, record: TreasuryRecord | None
 ) -> TreasuryEmissionPlan:
     """Keep the existing score vector and move only the target allocations."""
+    plan = _allocate_treasury_vote(legacy, vote, record)
+    if plan.config_status != "active" and plan.shares.earned_bps > 0:
+        _require_known_custody(
+            vote.head.coldkeys,
+            _fallback_earned_uids(plan, _encode_vote(plan), vote.validator_uid),
+        )
+    return plan
+
+
+def _allocate_treasury_vote(
+    legacy: EmissionPlan, vote: TreasuryVoteInputs, record: TreasuryRecord | None
+) -> TreasuryEmissionPlan:
     owner = legacy.recipient
     if owner is None or record is None:
         return _legacy(legacy, "no_eligible_scores", None)
@@ -215,9 +227,13 @@ def allocate_treasury_vote(
 
 
 def _keeps_positive_buckets(plan: TreasuryEmissionPlan) -> bool:
+    return _missing_bucket(plan.report(_encode_vote(plan))) is None
+
+
+def _encode_vote(plan: TreasuryEmissionPlan) -> tuple[tuple[int, int], ...]:
     raw = emission_candidate(plan.weights)
     if raw is None:
-        return False
+        return ()
     # The owner-vote guard requires these limits again before broadcast.
     vector = chain_weight_vector(
         raw,
@@ -227,11 +243,17 @@ def _keeps_positive_buckets(plan: TreasuryEmissionPlan) -> bool:
         max_weight_limit=Decimal(1),
         groups=plan.groups,
     )
+    return tuple(zip(vector.uint_uids, vector.uint_weights, strict=True))
+
+
+def _fallback_earned_uids(
+    plan: TreasuryEmissionPlan, encoded: Sequence[tuple[int, int]], validator_uid: int
+) -> Iterable[int]:
+    owner_uid = None if plan.recipient is None else plan.recipient.uid
     return (
-        _missing_bucket(
-            plan.report(tuple(zip(vector.uint_uids, vector.uint_weights, strict=True)))
-        )
-        is None
+        uid
+        for uid, weight in encoded
+        if weight > 0 and uid not in (owner_uid, validator_uid)
     )
 
 
@@ -258,10 +280,16 @@ def recheck_treasury_vote(
     plan: TreasuryEmissionPlan,
     state: TreasuryOwnerState | None,
     encoded: Sequence[tuple[int, int]],
+    *,
+    validator_uid: int,
 ) -> TreasuryAllocationReport:
     """Reject treasury identity changes and allocations that encoding erased."""
     report = plan.report(encoded)
     if plan.config_status != "active":
+        if state is not None:
+            _require_known_custody(
+                state.coldkeys, _fallback_earned_uids(plan, encoded, validator_uid)
+            )
         return report
     if state is None or not owner_controls_hotkey(state):
         raise EmissionBlocked(

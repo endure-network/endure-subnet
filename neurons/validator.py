@@ -1632,6 +1632,7 @@ class Validator(BaseValidatorNeuron):
                         tuple(
                             zip(attempt.uint_uids, attempt.uint_weights, strict=True)
                         ),
+                        validator_uid=int(self.uid),
                     )
             except TreasurySnapshotError as error:
                 self._record_refused_weight_attempt(attempt)

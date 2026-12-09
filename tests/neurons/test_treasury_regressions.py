@@ -7,6 +7,7 @@ import bittensor as bt
 import pytest
 
 from endure.base.rate_gate import AdaptiveRpcGate
+from endure.protocol.consensus_policy import TESTNET_GENESIS_HASH
 from endure.scoring.weight_processing import chain_weight_vector
 from endure.scoring.weights import normalize_weights
 from endure.storage.repository import Storage
@@ -14,6 +15,7 @@ from tests.neurons.test_emission_health import _client
 from tests.neurons.test_owner_vote_emission import (
     EARNED,
     OWNER_VOTE_176,
+    publish_burn,
     record_resolved_scores,
 )
 from tests.neurons.test_treasury_emission import (
@@ -159,6 +161,77 @@ def test_future_write_height_blocks_even_when_the_payload_is_malformed(
     else:
         assert chain.submissions == [EARNED]
         assert validator._emission_allocation["config_status"] == "invalid"
+
+
+def _off_policy(chain: TreasuryReplayChain, revoked: bool) -> str | None:
+    return (
+        f"endure.treasury.v1:{chain.owner_hotkey}:{chain.owner_coldkey}:revoke"
+        if revoked
+        else None
+    )
+
+
+@pytest.mark.parametrize("revoked", [False, True])
+def test_off_policy_needs_no_treasury_registration(
+    storage: Storage,
+    mock_validator_config: bt.Config,
+    *,
+    revoked: bool,
+) -> None:
+    chain = TreasuryReplayChain(storage, TESTNET_GENESIS_HASH)
+    chain.netuid = 504
+    chain.hotkeys[5], chain.coldkeys[5] = "unrelated-hotkey", ""
+    publish_burn(chain, 9800)
+    record_resolved_scores(storage, chain)
+    validator = _start(chain, mock_validator_config, "test")
+    validator.config.endure.serving_stage = "testnet"
+    chain.finalize(_off_policy(chain, revoked))
+
+    validator.set_weights()
+
+    assert chain.chain_weights == ((1, 1189), (2, 149), (176, 65535))
+    report = validator._emission_allocation
+    assert report["config_status"] == ("revoked" if revoked else "absent")
+    assert report["treasury_hotkey"] is None
+
+
+@pytest.mark.parametrize("revoked", [False, True])
+@pytest.mark.parametrize("stage", ["planning", "submission"])
+def test_missing_paid_custody_skips_only_the_attempt_not_the_off_policy(
+    storage: Storage,
+    mock_validator_config: bt.Config,
+    stage: str,
+    *,
+    revoked: bool,
+) -> None:
+    chain = TreasuryReplayChain(storage, TESTNET_GENESIS_HASH)
+    chain.netuid = 504
+    publish_burn(chain, 9800)
+    record_resolved_scores(storage, chain)
+    validator = _start(chain, mock_validator_config, "test")
+    validator.config.endure.serving_stage = "testnet"
+    chain.finalize(_off_policy(chain, revoked))
+    owner_record = chain.record
+    custody = chain.coldkeys[1]
+    if stage == "planning":
+        chain.coldkeys[1] = ""
+    else:
+        chain.before_prepare = lambda: chain.coldkeys.__setitem__(1, "")
+
+    validator.set_weights()
+
+    assert not chain.submissions
+    assert validator._emission_blocked_reason == "treasury_snapshot_inconsistent"
+    chain.before_prepare = None
+    chain.coldkeys[1] = custody
+    chain.block += 1
+    validator.set_weights()
+
+    assert chain.record == owner_record
+    assert chain.chain_weights == ((1, 1189), (2, 149), (176, 65535))
+    assert validator._emission_allocation["config_status"] == (
+        "revoked" if revoked else "absent"
+    )
 
 
 def test_finality_advancing_past_planning_head_replans_on_same_attempt(

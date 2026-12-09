@@ -10,7 +10,7 @@ so constants cannot drift outside the contract again.
 from pathlib import Path
 
 ACTIVATED_VERSION_REGISTRY_DIGEST = (
-    "881ebcf921a55c4e99d9de688aa4e9cc2e317902c263250ea96ff6d20df1be9a"
+    "ec67a76e2601ae07da419158e9543d40a47ac2ef2fc8b39c434bdc268b58de07"
 )
 ACTIVATED_VERSION_HISTORY_DIGEST = (
     "548e8bcd146de07d0001ac2d4349a3ddceda5ede288f96a537a976cc1e62e5de"
@@ -204,5 +204,5 @@ PREVIOUS_VERSION_DIGEST = (
 # No valid active record means legacy allocation. No mainnet routing.
 CURRENT_VERSION_KEY = 2046
 CURRENT_VERSION_DIGEST = (
-    "da810a649f27ae8ed061c0052ee36c02cf97e603fa35865dcd65f2f1dbcecdf6"
+    "55ad01ce6082359586131b990dff05a3214bb0c57418de05eae344e023c21a15"
 )

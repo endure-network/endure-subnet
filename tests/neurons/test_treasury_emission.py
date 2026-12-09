@@ -80,7 +80,7 @@ class TreasuryReplayChain(ReplayChain):
             assert netuid == self.netuid and self.finalized_info is not None
             return self.finalized_info
         if (
-            selected_indices == [0, 5, 6, 7, 52, 53, 57]
+            selected_indices in ([0, 5, 6, 7, 52, 53], [0, 5, 6, 7, 52, 53, 57])
             and self.before_prepare is not None
         ):
             self.before_prepare()
