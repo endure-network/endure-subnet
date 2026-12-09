@@ -118,19 +118,21 @@ class ReplayChain:
     def get_block_hash(self, block: int) -> str:
         if block == 0:
             return self.genesis
-        assert block == self.block
-        return self.finalized_head()[1]
+        assert block in (self.block, self.block - 1)
+        return f"0x{block:064x}"
 
     def finalized_head(self) -> tuple[int, str]:
-        # The replay head is final and carries no treasury record, so a leased
-        # mainnet vote reads an absent channel and keeps the legacy split.
-        return self.block, f"0x{self.block:064x}"
+        # Finality lags the planning head by one block. It carries no treasury
+        # record, so a leased mainnet vote reads an absent channel and keeps the
+        # legacy split.
+        return self.block - 1, f"0x{self.block - 1:064x}"
 
     def query_module(
         self, module: str, name: str, params: list[int | str], block: int
     ) -> SimpleNamespace:
         assert (module, name) == ("Commitments", "ChannelCommitmentOf")
-        assert params == [self.netuid, self.owner_hotkey, 228] and block == self.block
+        assert params == [self.netuid, self.owner_hotkey, 228]
+        assert block == self.finalized_head()[0]
         return SimpleNamespace(value=None)
 
     def commit_reveal_enabled(self, *, netuid: int) -> bool:
@@ -147,7 +149,7 @@ class ReplayChain:
         self, netuid: int, *, selected_indices: list[int], block: int
     ) -> SimpleNamespace:
         # Like the SDK's selective runtime call, unrequested fields stay None.
-        assert netuid == self.netuid and block == self.block
+        assert netuid == self.netuid and block in (self.block, self.block - 1)
         fields = {
             SelectiveMetagraphIndex.Block: block,
             SelectiveMetagraphIndex.Hotkeys: list(self.hotkeys),
@@ -1340,8 +1342,11 @@ def test_owner_changes_before_submission_refuse_the_prepared_vote(
         netuid: int, *, selected_indices: list[int], block: int
     ) -> SimpleNamespace:
         info = original(netuid, selected_indices=selected_indices, block=block)
-        if selected_indices == list(OWNER_STATE_METAGRAPH_INDICES):
-            # The subnet changes owner between planning and sending.
+        if selected_indices == list(OWNER_STATE_METAGRAPH_INDICES) and (
+            block == chain.block
+        ):
+            # The subnet changes owner after the finalized policy read, before
+            # sending.
             if change == "owner_coldkey":
                 info.owner_coldkey = "buyer-coldkey"
             elif change == "owner_hotkey":
@@ -1405,7 +1410,9 @@ def test_a_transient_owner_state_error_is_retried_at_the_submission_block(
     def flaky(
         netuid: int, *, selected_indices: list[int], block: int
     ) -> SimpleNamespace:
-        if selected_indices == list(OWNER_STATE_METAGRAPH_INDICES):
+        if selected_indices == list(OWNER_STATE_METAGRAPH_INDICES) and (
+            block == chain.block
+        ):
             reads.append(block)
             if len(reads) <= failures:
                 raise ConnectionError("owner state read reset")
@@ -1434,7 +1441,9 @@ def test_an_owner_state_error_that_persists_refuses_the_vote(
     def unreadable(
         netuid: int, *, selected_indices: list[int], block: int
     ) -> SimpleNamespace:
-        if selected_indices == list(OWNER_STATE_METAGRAPH_INDICES):
+        if selected_indices == list(OWNER_STATE_METAGRAPH_INDICES) and (
+            block == chain.block
+        ):
             reads.append(block)
             raise ConnectionError("owner state read reset")
         return original(netuid, selected_indices=selected_indices, block=block)
