@@ -9,7 +9,6 @@ from typing import Literal, TypedDict
 
 from endure.runtime.treasury_config import (
     TreasuryDestination,
-    TreasuryMetagraph,
     TreasuryRecord,
     TreasuryShares,
     TreasurySnapshotError,
@@ -40,11 +39,6 @@ class TreasuryEmissionBlocked(RuntimeError):
     def __init__(self, reason: TreasuryBlockReason, detail: str) -> None:
         super().__init__(detail)
         self.reason: TreasuryBlockReason = reason
-
-
-@dataclass(frozen=True, slots=True)
-class TreasuryOwnerState(OwnerState):
-    validator_permit: Sequence[bool]
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,7 +181,7 @@ def _allocate_treasury_vote(
         return _legacy(legacy, "no_eligible_scores", block)
     route = None
     if config.destination is not None:
-        route = _resolve_route(vote, record.snapshot, config.destination)
+        route = _resolve_route(vote, record, config.destination)
         if route is None:
             return _legacy(legacy, "recipient_ineligible", block)
 
@@ -259,12 +253,13 @@ def _fallback_earned_uids(
 
 def _resolve_route(
     vote: TreasuryVoteInputs,
-    finalized: TreasuryMetagraph,
+    record: TreasuryRecord,
     destination: TreasuryDestination,
 ) -> TreasuryRoute | None:
-    uid = treasury_uid(finalized, destination)
+    uid = treasury_uid(record.snapshot, destination)
     if (
         uid is None
+        or record.recipient_voted is not False
         or treasury_uid(vote.head, destination) != uid
         or uid >= len(vote.local_hotkeys)
         or vote.local_hotkeys[uid] != destination.hotkey
@@ -278,7 +273,7 @@ def _resolve_route(
 
 def recheck_treasury_vote(
     plan: TreasuryEmissionPlan,
-    state: TreasuryOwnerState | None,
+    state: OwnerState | None,
     encoded: Sequence[tuple[int, int]],
     *,
     validator_uid: int,

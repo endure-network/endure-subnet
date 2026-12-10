@@ -102,8 +102,8 @@ operator checks, not commit/reveal delivery.
 Use the [treasury candidate on key `2046`](specs/2026-11-30-treasury-emission-routing.md#activation-and-rollback-gate).
 After release approval, promote the qualified revision through the normal
 [`develop` to `staging` flow](running_on_staging.md). Use only test accounts.
-Do not manually deploy the worktree or promote this testnet candidate to
-mainnet.
+Do not manually deploy the worktree. The same artifact can later serve mainnet
+SN30 only after its own [release decision](running_on_mainnet.md#treasury-routing-candidate).
 
 For an isolated local rehearsal, use a runtime with `ChannelCommitmentOf`,
 `ChannelReservePayerOf`, and `Commitments.set_commitment_to`. Add
@@ -113,33 +113,44 @@ exercise treasury dispatch. Use real chain commit/reveal where available;
 mark direct weights separately and repeat with commit/reveal on testnet.
 
 Before publishing, register a dedicated treasury hotkey under the designated
-test custody coldkey, not the subnet owner coldkey. Don't use it for forecasts,
-validation, or delegation. Verify the registration and stake position, and
-check that collateral locks and auto-staking won't obscure the credit. If
-custody uses a multisig, check its spending quorum separately during treasury
-setup. This rehearsal does not require or authorize a transfer.
+test custody coldkey, not the subnet owner coldkey, while `CollateralLockShare`
+is 0. Never use it for forecasts, validation, delegation or weights: one set or
+commit ends its eligibility for that registration. From the custody coldkey,
+set its subnet auto-stake destination to the owner validator
+(`set_coldkey_auto_stake_hotkey`; btcli `stake set-auto`) before the first
+payment. If custody uses a multisig, check its spending quorum separately during
+treasury setup. This rehearsal does not require or authorize a transfer.
 Use the [unsigned owner tool](specs/2026-11-30-treasury-emission-routing.md#operator-preview)
-to read back the owner and channel and prepare each update or revoke. The
-authorized test owner signs separately after checking the chain, call, and fee.
+to read back the owner and channel and prepare each update or revoke. Run its
+`preflight` before deploying the candidate, and pass the candidate validator
+to each `update` as `--upgraded-validator`. The authorized test owner signs
+separately after checking the chain, call, and fee.
 
 1. **Legacy baseline:** run one key `2046` validator with current key `2046`
    miners until it has positive eligible scores. Keep the channel absent or
    revoked and the legacy burn at 9,800 bps. Confirm finalized weights for
-   `200/9800/0` in earned/burn/treasury order. Record the starting Alpha stake.
+   `200/9800/0` in earned/burn/treasury order. Record custody's starting stake
+   on the owner validator.
 2. **Activate:** finalize `200` earned and `9800` treasury. Record the
-   candidate's `200/0/9800` targets, then its finalized row and the treasury
-   credit. Compare clipping and eventual incentives rather than assuming
-   proportional payouts.
+   candidate's `200/0/9800` targets, then its finalized row and the
+   `AutoStakeAdded` credit to the owner validator. Compare clipping and
+   eventual incentives rather than assuming proportional payouts.
 3. **Update without restart:** finalize `200` earned and `8000` treasury. On
    the same candidate process, confirm targets `200/1800/8000`, the finalized
-   row, and another treasury stake credit.
-4. **Revoke and drain:** finalize a revoke. Track pending candidate commits
+   row, and another credit. After the epoch following the first credit, the
+   treasury hotkey still holds no stake and no permit.
+4. **Outside stake:** from a separate test coldkey, stake a small amount onto
+   the treasury hotkey (any amount earns a permit on `504`). After the next
+   epoch gives it a permit, confirm the candidate still votes `200/1800/8000`
+   and the treasury's pay still lands on the owner validator.
+5. **Revoke and drain:** finalize a revoke. Track pending candidate commits
    through reveal or expiry; wait until treasury rows are replaced or no longer
    eligible. Confirm the legacy split and a subsequent finalized epoch without
    a treasury incentive credit. A revoke doesn't reverse a settled payout.
 
-Capture four finalized observation windows from the same validator process;
-record the revoke as a separate event before the post-drain window. Pin the
+Capture five finalized observation windows from the same validator process;
+record the outside `StakeAdded` event before the permitted window, and the
+revoke as a separate event before the post-drain window. Pin the
 chain genesis, runtime spec, blocks, exact source revision and image digest,
 content revision, owner policy, confirmed weight intents, and actual weight
 rows with recipient UIDs. Mark direct weights separately from chain
@@ -147,11 +158,14 @@ commit/reveal. Record outside validators only if observed, with effective
 active stake where available. Do not start a second miner fleet or infer
 compatibility or payout behavior from unobserved validators.
 
-Retain finalized incentives, withholding, and the credit and balance delta
-for the exact `(netuid, treasury hotkey, custody coldkey)` position. Exclude
-unrelated stake changes. Use `treasury_preview read --at-block <finalized-height>
---position-hotkey <hotkey> --position-coldkey <custody-coldkey>` with the same
-network and netuid for before/after balances in integer Alpha rao. Run the
+Retain finalized incentives, withholding, each `AutoStakeAdded` event, and
+custody's stake on the owner validator at each window's endpoints. Dividends on
+that stake add to it, so the checker requires growth of at least the auto-staked
+pay. Use `treasury_preview read --at-block <finalized-height> --position-hotkey
+<owner-hotkey> --position-coldkey <custody-coldkey>` with the same network and
+netuid for balances in integer Alpha rao. At each window's policy block, record
+the treasury UID's permit, own stake, `BlockAtRegistration`, per-mechanism
+`LastUpdate` and weight-row length, and its queued CR2/CR4 commits. Run the
 [staging soak gate](running_on_staging.md#testnet-soak-gate) on the exact
 candidate revision. Mock outputs or prepared weights alone don't qualify it.
 

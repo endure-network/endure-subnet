@@ -32,6 +32,8 @@ BPS: Final = 10_000
 MAX_WEIGHT: Final = 65_535
 REHEARSAL_KEY: Final = 2046
 ZERO_HASH: Final = "0x" + "00" * 32
+# Share-pool values floor on each conversion; a few rao, never an epoch's pay.
+STAKE_ROUNDING_RAO: Final = 1_000
 CAVEAT: Final = (
     "Operator-captured evidence only; not RPC/finality or artifact attestation, "
     "proof of evidence completeness, or proof of payout causality."
@@ -47,12 +49,16 @@ type ImageDigest = Annotated[str, Field(pattern=r"^sha256:[0-9a-f]{64}$")]
 type Label = Annotated[str, StringConstraints(min_length=1, strip_whitespace=True)]
 type Split = tuple[U16, U16, U16]
 type Buckets = tuple[int, int, int]
-type Phase = Literal["baseline", "route_9800", "route_8000", "post_drain"]
+type Phase = Literal[
+    "baseline", "route_9800", "route_8000", "route_permitted", "post_drain"
+]
 type Mode = Literal["direct", "cr4"]
+type Positive = Annotated[int, Field(gt=0, le=2**64 - 1)]
 SPLITS: Final[Mapping[Phase, Split]] = {
     "baseline": (200, 9800, 0),
     "route_9800": (200, 0, 9800),
     "route_8000": (200, 1800, 8000),
+    "route_permitted": (200, 1800, 8000),
     "post_drain": (200, 9800, 0),
 }
 
@@ -73,6 +79,7 @@ def _strict_bool(value: JsonValue) -> bool:
 
 
 type ObservedTrue = Annotated[Literal[True], BeforeValidator(_strict_bool)]
+type Observed = Annotated[bool, BeforeValidator(_strict_bool)]
 
 
 class Evidence(BaseModel):
@@ -128,12 +135,44 @@ class AlphaSample(Evidence):
     balance_alpha_rao: U64
 
 
-class AlphaReceipt(Evidence):
-    """Gross position credit from the finalized epoch payout trace, even if zero."""
+class AutoStake(Evidence):
+    """Normalized finalized AutoStakeAdded event for the treasury's incentive."""
 
     block: U32
-    position: Position
-    gross_credit_alpha_rao: U64
+    event_index: U32
+    netuid: U16
+    destination: Hex32
+    hotkey: Hex32
+    owner: Hex32
+    incentive_alpha_rao: Positive
+
+
+class RecipientState(Evidence):
+    """Treasury UID facts at the finalized block the window's policy was read at.
+
+    One LastUpdate and weight-row length per mechanism; queued commits count
+    CR2 and CR4 entries for the treasury hotkey across mechanisms.
+    """
+
+    block: U32
+    uid: U16
+    validator_permit: Observed
+    stake_alpha_rao: U64
+    block_at_registration: U32
+    last_update_blocks: Annotated[tuple[U64, ...], Field(min_length=1, max_length=16)]
+    weight_row_entries: Annotated[tuple[U16, ...], Field(min_length=1, max_length=16)]
+    queued_commits: U32
+
+
+class OutsideStake(Evidence):
+    """Normalized finalized StakeAdded event onto the treasury hotkey."""
+
+    block: U32
+    event_index: U32
+    coldkey: Hex32
+    hotkey: Hex32
+    netuid: U16
+    alpha_rao: Positive
 
 
 class Registration(Evidence):
@@ -217,9 +256,10 @@ class Window(Evidence):
     applied_split_bps: Split
     candidate_row: CandidateRow
     outside_rows: tuple[VoterRow, ...] = ()
+    recipient_state: RecipientState
     before: AlphaSample
     after: AlphaSample
-    alpha_receipt: AlphaReceipt
+    auto_stake: AutoStake | None = None
 
 
 class Revoke(Evidence):
@@ -236,12 +276,15 @@ class Drain(Evidence):
 
 
 class Manifest(Evidence):
-    schema_version: Annotated[int, Field(ge=2, le=2)]
+    schema_version: Annotated[int, Field(ge=3, le=3)]
     chain: Chain
     blocks: tuple[Block, ...]
     candidate: Candidate
+    # The designated recipient, and custody's stake on the owner validator.
     position: Position
-    windows: tuple[Window, Window, Window, Window]
+    stake_position: Position
+    windows: tuple[Window, Window, Window, Window, Window]
+    outside_stake: OutsideStake
     revoke: Revoke
     drain: Drain
 
@@ -250,7 +293,9 @@ class WindowReport(Evidence):
     phase: Phase
     candidate_row: CandidateRow
     encoded_buckets: Buckets
-    alpha_receipt: AlphaReceipt
+    recipient_permit: bool
+    auto_stake: AutoStake | None
+    stake_growth_alpha_rao: int
     outside_observed_buckets: tuple[Buckets | None, ...]
 
 
@@ -306,16 +351,18 @@ def _check_policy(
     )
 
 
+def _anchors(window: Window) -> tuple[int, int, int, int]:
+    return window.policy.block, window.start_block, window.epoch_block, window.end_block
+
+
 def _check_timeline(manifest: Manifest) -> None:
-    baseline, first, second, post = manifest.windows
+    baseline, first, second, permitted, post = manifest.windows
     revoke = manifest.revoke.policy.block
     drain = manifest.drain
     order = [
-        *(
-            block
-            for w in (baseline, first, second)
-            for block in (w.policy.block, w.start_block, w.epoch_block, w.end_block)
-        ),
+        *(block for w in (baseline, first, second) for block in _anchors(w)),
+        manifest.outside_stake.block,
+        *_anchors(permitted),
         revoke,
         *(
             (drain.last_pre_revoke_reveal_block,)
@@ -329,7 +376,7 @@ def _check_timeline(manifest: Manifest) -> None:
     ]
     require(
         all(a < b for a, b in zip(order, order[1:], strict=False)),
-        "phase, revoke, drain or epoch anchors out of order",
+        "phase, outside stake, revoke, drain or epoch anchors out of order",
     )
     require(
         drain.rollover_block <= post.policy.block < post.start_block,
@@ -483,21 +530,13 @@ def _check_window(window: Window, manifest: Manifest) -> WindowReport:
     ):
         require(
             sample.block == block
-            and sample.position == manifest.position
-            and sample.registered_coldkey == manifest.position.coldkey,
-            f"{phase}: wrong owned Alpha position or endpoint block",
+            and sample.position == manifest.stake_position
+            and sample.registered_coldkey == window.policy.owner_coldkey,
+            f"{phase}: wrong owner-validator stake position or endpoint block",
         )
-    receipt = window.alpha_receipt
-    require(
-        receipt.block == window.epoch_block and receipt.position == manifest.position,
-        f"{phase}: wrong Alpha receipt position or epoch block",
-    )
-    credit = receipt.gross_credit_alpha_rao
-    require(
-        window.after.balance_alpha_rao - window.before.balance_alpha_rao == credit,
-        f"{phase}: Alpha credit does not reconcile with position balances",
-    )
-    require((credit > 0) == active, f"{phase}: wrong Alpha credit for phase")
+    growth = window.after.balance_alpha_rao - window.before.balance_alpha_rao
+    _check_auto_stake(window, manifest, active, growth)
+    _check_recipient(window, phase)
     require(
         (row.treasury_pre_clip > 0) == active
         and row.treasury_post_clip <= row.treasury_pre_clip,
@@ -512,12 +551,63 @@ def _check_window(window: Window, manifest: Manifest) -> WindowReport:
         phase=phase,
         candidate_row=row,
         encoded_buckets=buckets,
-        alpha_receipt=receipt,
+        recipient_permit=window.recipient_state.validator_permit,
+        auto_stake=window.auto_stake,
+        stake_growth_alpha_rao=growth,
         outside_observed_buckets=tuple(
             None if v.targets is None else _buckets(v.targets, window, registry)
             for v in window.outside_rows
         ),
     )
+
+
+def _check_auto_stake(
+    window: Window, manifest: Manifest, active: bool, growth: int
+) -> None:
+    event = window.auto_stake
+    if event is None:
+        require(not active, f"{window.phase}: missing AutoStakeAdded at the epoch")
+        return
+    require(active, f"{window.phase}: treasury paid while not routed")
+    require(
+        (event.block, event.netuid) == (window.epoch_block, manifest.chain.netuid)
+        and (event.destination, event.hotkey, event.owner)
+        == (
+            manifest.stake_position.hotkey,
+            manifest.position.hotkey,
+            manifest.position.coldkey,
+        ),
+        f"{window.phase}: AutoStakeAdded is not the treasury's pay to the owner validator",
+    )
+    require(
+        growth + STAKE_ROUNDING_RAO >= event.incentive_alpha_rao,
+        f"{window.phase}: owner-validator stake grew less than the auto-staked pay",
+    )
+
+
+def _check_recipient(window: Window, phase: Phase) -> None:
+    state = window.recipient_state
+    require(
+        (state.block, state.uid) == (window.policy.block, window.treasury_uid),
+        f"{phase}: recipient state not read at the policy block",
+    )
+    require(
+        len(state.weight_row_entries) == len(state.last_update_blocks)
+        and all(b == state.block_at_registration for b in state.last_update_blocks)
+        and not any(state.weight_row_entries)
+        and state.queued_commits == 0,
+        f"{phase}: treasury hotkey has set or committed weights",
+    )
+    if phase in ("route_9800", "route_8000"):
+        require(
+            not state.validator_permit and state.stake_alpha_rao == 0,
+            f"{phase}: auto-stake did not keep the treasury hotkey empty",
+        )
+    elif phase == "route_permitted":
+        require(
+            state.validator_permit and state.stake_alpha_rao > 0,
+            f"{phase}: outside stake did not give the treasury hotkey a permit",
+        )
 
 
 def verify(manifest: Manifest, expected: Expected) -> Report:
@@ -553,6 +643,20 @@ def verify(manifest: Manifest, expected: Expected) -> Report:
         position.hotkey not in (position.coldkey, candidate.hotkey),
         "position: treasury hotkey must be distinct from custodian and candidate",
     )
+    revoke = manifest.revoke.policy
+    require(
+        manifest.stake_position
+        == Position(
+            netuid=chain.netuid, hotkey=revoke.owner.hotkey, coldkey=position.coldkey
+        ),
+        "stake position: not custody's stake on the owner validator",
+    )
+    outside = manifest.outside_stake
+    require(
+        (outside.hotkey, outside.netuid) == (position.hotkey, chain.netuid)
+        and outside.coldkey not in (position.coldkey, revoke.owner_coldkey),
+        "outside stake: not another coldkey's stake onto the treasury hotkey",
+    )
     require(
         candidate.source_revision == expected.source_sha,
         "candidate: source revision mismatch",
@@ -571,21 +675,21 @@ def verify(manifest: Manifest, expected: Expected) -> Report:
         "candidate: wrong key-2046 protocol contract",
     )
 
-    baseline, first, second, post = manifest.windows
+    baseline, first, second, permitted, post = manifest.windows
     require(
         tuple(w.phase for w in manifest.windows) == tuple(SPLITS),
-        "expected baseline, route_9800, route_8000, post_drain in order",
+        f"expected {', '.join(SPLITS)} in order",
     )
-    revoke = manifest.revoke.policy
     require(
         baseline.policy.channel in ("absent", "revoke")
         and (
             first.policy.channel,
             second.policy.channel,
+            permitted.policy.channel,
             revoke.channel,
             post.policy.channel,
         )
-        == ("active", "active", "revoke", "revoke"),
+        == ("active", "active", "active", "revoke", "revoke"),
         "wrong channel state for rehearsal phase or separate revoke",
     )
     _check_policy(revoke, position, None)
@@ -616,17 +720,20 @@ def verify(manifest: Manifest, expected: Expected) -> Report:
 
 
 COLLECTION: Final = """\
-Use --schema for the v2 JSON fields. Keep the underlying finalized RPC records,
+Use --schema for the v3 JSON fields. Keep the underlying finalized RPC records,
 epoch traces, confirmed intent records, and process/container evidence for review.
 Use lowercase 0x-prefixed public AccountIds and chain hashes. Capture candidate
 Weights/LastUpdate and the complete UID/hotkey snapshot at the measured epoch, not
 just prepared targets. Record the successful originating extrinsic and, for CR4,
 the matching reveal event at installation. Pin all candidate evidence heights.
-Capture gross Alpha payout traces (including zero) and position balance reads at
-each endpoint. A zero balance delta alone is not proof of no credit.
-Outside rows are optional observations; they do not establish compatibility.
-Public testnet verification requires CR4 in every window. Use --local-genesis
-only for an isolated chain: a pass there is local validation, not qualification.
+Record each paid epoch's AutoStakeAdded event and custody's stake on the owner
+validator at each endpoint. At each policy block, record the treasury UID's
+permit, own stake, BlockAtRegistration, per-mechanism LastUpdate and weight-row
+length, and its queued CR2/CR4 commits. Record the outside StakeAdded event that
+precedes route_permitted. Outside rows are optional observations; they do not
+establish compatibility. Public testnet verification requires CR4 in every
+window. Use --local-genesis only for an isolated chain: a pass there is local
+validation, not qualification.
 """
 
 
@@ -638,10 +745,10 @@ def main() -> int:
     )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument(
-        "manifest", nargs="?", type=Path, help="one v2 JSON evidence manifest"
+        "manifest", nargs="?", type=Path, help="one v3 JSON evidence manifest"
     )
     mode.add_argument(
-        "--schema", action="store_true", help="print the v2 JSON Schema and exit"
+        "--schema", action="store_true", help="print the v3 JSON Schema and exit"
     )
     parser.add_argument(
         "--expected-source-sha", help="approved full Git SHA (40 lowercase hex digits)"

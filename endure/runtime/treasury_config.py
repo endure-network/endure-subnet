@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from typing import Final, Literal, Protocol
 
 from async_substrate_interface.errors import (
@@ -21,7 +21,9 @@ from endure.scoring.emission_policy import FULL_BURN_BPS, OWNER_STATE_METAGRAPH_
 
 TREASURY_CHANNEL: Final = 228
 TREASURY_PREFIX: Final = "endure.treasury.v1"
-TREASURY_METAGRAPH_INDICES: Final = (*OWNER_STATE_METAGRAPH_INDICES, 57)
+# Subtensor keys mechanism-scoped vectors by ``mechanism * 4096 + netuid``.
+_MECHANISM_STRIDE: Final = 4096
+_MAX_MECHANISMS: Final = 16
 _BPS: Final = re.compile(r"0|[1-9][0-9]{0,4}")
 _BIG_RAW_LIMIT: Final = 512
 _SS58_ACCOUNT_LENGTH: Final = 48
@@ -121,8 +123,6 @@ class TreasuryMetagraph(Protocol):
     def hotkeys(self) -> Sequence[str]: ...
     @property
     def coldkeys(self) -> Sequence[str]: ...
-    @property
-    def validator_permit(self) -> Sequence[bool]: ...
 
 
 class _StorageValue(Protocol):
@@ -141,12 +141,18 @@ class TreasuryChain(Protocol):
         self, module: str, name: str, params: list[int | str], block: int
     ) -> _StorageValue: ...
 
+    def query_map(
+        self, module: str, name: str, params: list[int | str], block: int
+    ) -> Iterable[tuple[object, object]]: ...
+
 
 @dataclass(frozen=True, slots=True)
 class TreasuryRecord:
     snapshot: TreasuryMetagraph
     status: RecordStatus
     config: TreasuryConfig | None = None
+    # Read only for a registered recipient of an active record; ``None`` otherwise.
+    recipient_voted: bool | None = None
 
 
 def revoke_payload(owner_hotkey: str, owner_coldkey: str) -> str:
@@ -163,7 +169,7 @@ def read_treasury_record(
             f"SDK block hash does not match finalized head {block}"
         )
     snapshot = chain.get_metagraph_info(
-        netuid, selected_indices=list(TREASURY_METAGRAPH_INDICES), block=block
+        netuid, selected_indices=list(OWNER_STATE_METAGRAPH_INDICES), block=block
     )
     if (
         snapshot is None
@@ -186,7 +192,12 @@ def read_treasury_record(
     decoded = _decode_record(snapshot, record)
     if decoded.status not in ("active", "revoked"):
         return decoded
-    return _authorized_record(chain, params, decoded)
+    authorized = _authorized_record(chain, params, decoded)
+    destination = None if authorized.config is None else authorized.config.destination
+    if destination is None or (uid := treasury_uid(snapshot, destination)) is None:
+        return authorized
+    voted = recipient_voted(chain, netuid, uid, destination.hotkey, block)
+    return replace(authorized, recipient_voted=voted)
 
 
 def _authorized_record(
@@ -220,7 +231,13 @@ def _authorized_record(
 def _unsupported_record(
     snapshot: TreasuryMetagraph, error: Exception
 ) -> TreasuryRecord:
-    if (
+    if _unsupported(error):
+        return TreasuryRecord(snapshot, "unsupported")
+    raise error
+
+
+def _unsupported(error: Exception) -> bool:
+    return (
         isinstance(error, (StorageFunctionNotFound, NotImplementedError))
         or (
             isinstance(error, SubstrateRequestException)
@@ -236,9 +253,7 @@ def _unsupported_record(
                 )
             )
         )
-    ):
-        return TreasuryRecord(snapshot, "unsupported")
-    raise error
+    )
 
 
 def _decode_record(snapshot: TreasuryMetagraph, record: object) -> TreasuryRecord:
@@ -325,12 +340,12 @@ def owner_controls_hotkey(snapshot: TreasuryMetagraph) -> bool:
 def treasury_uid(
     snapshot: TreasuryMetagraph, destination: TreasuryDestination
 ) -> int | None:
-    """Resolve a dedicated, non-owner miner by both registered keys."""
+    """Resolve a dedicated, non-owner miner by both registered keys.
+
+    A validator permit does not matter: anyone can stake onto a hotkey and
+    give it one. Whether the recipient ever voted is ``recipient_voted``.
+    """
     _require_custody_vectors(snapshot)
-    if not snapshot.validator_permit or len(snapshot.validator_permit) != len(
-        snapshot.hotkeys
-    ):
-        raise TreasurySnapshotError("missing or inconsistent treasury permit vector")
     if (
         destination.coldkey == snapshot.owner_coldkey
         or destination.hotkey == snapshot.owner_hotkey
@@ -338,13 +353,92 @@ def treasury_uid(
     ):
         return None
     uid = snapshot.hotkeys.index(destination.hotkey)
-    if not snapshot.coldkeys[uid] or type(snapshot.validator_permit[uid]) is not bool:
-        raise TreasurySnapshotError(
-            "missing treasury custody or validator permit evidence"
+    if not snapshot.coldkeys[uid]:
+        raise TreasurySnapshotError("missing treasury custody evidence")
+    return uid if snapshot.coldkeys[uid] == destination.coldkey else None
+
+
+def recipient_voted(
+    chain: TreasuryChain, netuid: int, uid: int, hotkey: str, block: int
+) -> bool:
+    """Whether the recipient set or committed weights since it registered.
+
+    Registration sets each mechanism's ``LastUpdate`` to the registration
+    block. Every later set or commit (direct, delegated, CR2 or CR4) writes
+    the UID's weight row or moves ``LastUpdate``, and a commit stays queued
+    until it is revealed or expires. Evidence that cannot show all four facts
+    (an unsupported runtime or malformed history) counts as a vote, so the
+    record falls back to the legacy split instead of blocking emission.
+    """
+    try:
+        count = _storage_int(chain, "MechanismCountCurrent", [netuid], block)
+        registered = _storage_int(chain, "BlockAtRegistration", [netuid, uid], block)
+        if not 1 <= count <= _MAX_MECHANISMS:
+            raise TreasurySnapshotError(f"unsupported mechanism count {count}")
+        indices = [m * _MECHANISM_STRIDE + netuid for m in range(count)]
+        return any(
+            _row_or_update(chain, index, uid, registered, block)
+            or _commit_queued(chain, index, hotkey, block)
+            for index in indices
         )
+    except TreasurySnapshotError:
+        return True
+    except (ValueError, NotImplementedError, SubstrateRequestException) as error:
+        if _unsupported(error):
+            return True
+        raise
+
+
+def _row_or_update(
+    chain: TreasuryChain, index: int, uid: int, registered: int, block: int
+) -> bool:
+    last_update = _storage(chain, "LastUpdate", [index], block)
+    row = _storage(chain, "Weights", [index, uid], block)
+    if (
+        not isinstance(last_update, list)
+        or not all(type(value) is int for value in last_update)
+        or not isinstance(row, list)
+    ):
+        raise TreasurySnapshotError("malformed recipient weight evidence")
+    # Subtensor reads a missing LastUpdate entry as 0, never a registration.
     return (
-        uid
-        if snapshot.coldkeys[uid] == destination.coldkey
-        and not snapshot.validator_permit[uid]
-        else None
+        bool(row) or (last_update[uid] if uid < len(last_update) else 0) != registered
     )
+
+
+def _commit_queued(chain: TreasuryChain, index: int, hotkey: str, block: int) -> bool:
+    commits = _storage(chain, "WeightCommits", [index, hotkey], block)
+    if not (commits is None or isinstance(commits, list)):
+        raise TreasurySnapshotError("malformed recipient commit evidence")
+    return bool(commits) or any(
+        _queued_by(queue, hotkey)
+        for _, queue in chain.query_map(
+            "SubtensorModule", "TimelockedWeightCommits", [index], block
+        )
+    )
+
+
+def _queued_by(queue: object, hotkey: str) -> bool:
+    if not isinstance(queue, (list, tuple)):
+        raise TreasurySnapshotError("malformed timelocked commit queue")
+    for entry in queue:
+        if not isinstance(entry, (list, tuple)) or not entry:
+            raise TreasurySnapshotError("malformed timelocked commit entry")
+        if entry[0] == hotkey:
+            return True
+    return False
+
+
+def _storage(
+    chain: TreasuryChain, name: str, params: list[int | str], block: int
+) -> object:
+    return chain.query_module("SubtensorModule", name, params, block).value
+
+
+def _storage_int(
+    chain: TreasuryChain, name: str, params: list[int | str], block: int
+) -> int:
+    value = _storage(chain, name, params, block)
+    if type(value) is not int or value < 0:
+        raise TreasurySnapshotError(f"malformed {name} evidence")
+    return value

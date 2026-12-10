@@ -95,7 +95,6 @@ from endure.protocol.vertical import AssessmentRoundProgram, VerticalRuntime
 from endure.runtime.identity import runtime_identity
 from endure.runtime.resolve import resolve_runtime_provider
 from endure.runtime.treasury_config import (
-    TREASURY_METAGRAPH_INDICES,
     TreasurySnapshotError,
     read_treasury_record,
 )
@@ -104,7 +103,6 @@ from endure.runtime.treasury_emission import (
     TreasuryBlockReason,
     TreasuryEmissionBlocked,
     TreasuryEmissionPlan,
-    TreasuryOwnerState,
     TreasuryVoteInputs,
     allocate_treasury_vote,
     recheck_treasury_vote,
@@ -129,6 +127,7 @@ from endure.scoring.emission_policy import (
     EmissionBlockReason,
     EmissionPlan,
     OwnerCommitment,
+    OwnerState,
     OwnerVoteRecipient,
     plan_emission,
     recheck_owner_state,
@@ -1396,8 +1395,7 @@ class Validator(BaseValidatorNeuron):
                     )
                 )
             if (
-                network == "testnet"
-                and snapshot is not None
+                snapshot is not None
                 and plan_result.due
                 and treasury_deployment_enabled(
                     TreasuryDeployment(
@@ -1407,6 +1405,7 @@ class Validator(BaseValidatorNeuron):
                         owner_vote_network=network,
                         serving_stage=str(self.config.endure.serving_stage),
                         local_rehearsal=devnet_treasury_enabled(self.config),
+                        owner_hotkey=snapshot.owner_hotkey,
                     )
                 )
             ):
@@ -1502,7 +1501,7 @@ class Validator(BaseValidatorNeuron):
             ) from error
         return OwnerCommitment(hotkey=hotkey, block=block, record=record)
 
-    def _owner_state_at(self, block: int | None) -> TreasuryOwnerState | None:
+    def _owner_state_at(self, block: int | None) -> OwnerState | None:
         """Re-read the subnet owner facts at the submission block.
 
         The recheck needs the chain as of this block, so a cached snapshot
@@ -1510,17 +1509,11 @@ class Validator(BaseValidatorNeuron):
         """
         if block is None:
             return None
-        treasury_plan = getattr(self, "_treasury_plan", None)
-        check_permit = treasury_plan is not None and treasury_plan.route is not None
         try:
             info = _read_owner_fact(
                 lambda: self.subtensor.get_metagraph_info(
                     netuid=int(self.config.netuid),
-                    selected_indices=list(
-                        TREASURY_METAGRAPH_INDICES
-                        if check_permit
-                        else OWNER_STATE_METAGRAPH_INDICES
-                    ),
+                    selected_indices=list(OWNER_STATE_METAGRAPH_INDICES),
                     block=block,
                 ),
                 what="owner state",
@@ -1532,13 +1525,12 @@ class Validator(BaseValidatorNeuron):
             return None
         if info is None:
             return None
-        return TreasuryOwnerState(
+        return OwnerState(
             block=info.block,
             owner_hotkey=info.owner_hotkey,
             owner_coldkey=info.owner_coldkey,
             hotkeys=info.hotkeys,
             coldkeys=info.coldkeys,
-            validator_permit=info.validator_permit if check_permit else (),
         )
 
     def _emission_blended_snapshot(self) -> dict[str, Decimal]:

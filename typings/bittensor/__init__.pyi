@@ -5,7 +5,7 @@ needed. Primary purpose: catch pre-v10 lowercase-API drift
 (bt.wallet -> bt.Wallet etc.) at typecheck time.
 """
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any, Self
 
 from . import mock as mock
@@ -35,8 +35,12 @@ class _Substrate:
     def get_chain_finalised_head(self) -> str: ...
     def get_block_number(self, block_hash: str) -> int: ...
     def compose_call(
-        self, *, call_module: str, call_function: str,
-        call_params: Mapping[str, object], block_hash: str,
+        self,
+        *,
+        call_module: str,
+        call_function: str,
+        call_params: Mapping[str, object],
+        block_hash: str,
     ) -> _ComposedCall: ...
 
 class Subtensor:
@@ -58,7 +62,11 @@ class Subtensor:
         self, netuid: int, hotkey_ss58: str, block: int | None = ...
     ) -> object: ...
     def get_stake(
-        self, coldkey_ss58: str, hotkey_ss58: str, netuid: int, block: int | None = ...,
+        self,
+        coldkey_ss58: str,
+        hotkey_ss58: str,
+        netuid: int,
+        block: int | None = ...,
     ) -> _AlphaBalance: ...
     def set_commitment(
         self,
@@ -89,13 +97,25 @@ class Subtensor:
     def set_weights(self, *args: Any, **kwargs: Any) -> Any: ...
     def weights(self, netuid: int) -> Any: ...
     def query_module(
-        self, module: str, name: str, params: list[int | str] | None = ...,
+        self,
+        module: str,
+        name: str,
+        params: list[int | str] | None = ...,
         block: int | None = ...,
     ) -> _ScaleValue: ...
+    # Decoded (key, value) pairs; values are plain Python, not ScaleObj.
+    def query_map(
+        self,
+        module: str,
+        name: str,
+        params: list[int | str] | None = ...,
+        block: int | None = ...,
+    ) -> Iterable[tuple[object, object]]: ...
     def close(self) -> None: ...
 
 class MetagraphInfo:
     """Subset of SDK 10.5's chain snapshot used for emission safety."""
+
     block: int
     owner_hotkey: str | None
     owner_coldkey: str | None
@@ -107,6 +127,11 @@ class MetagraphInfo:
     # Devnet cycle evidence only; Balance values are printed, never computed on.
     incentives: list[float]
     emission: list[object]
+    # Treasury update preflight: raw u16 Kappa and integer stake in rao.
+    kappa: int
+    max_validators: int
+    active: list[bool]
+    total_stake: list[_AlphaBalance]
 
 class Metagraph:
     n: Any
