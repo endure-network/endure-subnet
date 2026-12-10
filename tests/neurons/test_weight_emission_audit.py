@@ -2774,7 +2774,10 @@ class _ChainTransport:
         self.genesis_reads = 0
         self.substrate = MagicMock()
         self.substrate.get_block_number.return_value = 90
-        self.substrate.query_map.return_value = []
+        # An empty map: one SDK QueryMapResult page with no records.
+        self.substrate.query_map.return_value = SimpleNamespace(
+            records=[], last_key=None
+        )
 
     def close(self) -> None:
         return None

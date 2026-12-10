@@ -259,6 +259,8 @@ def _resolve_route(
     uid = treasury_uid(record.snapshot, destination)
     if (
         uid is None
+        # Yuma masks a validator's weight on itself: routing there pays no one.
+        or uid == vote.validator_uid
         or record.recipient_voted is not False
         or treasury_uid(vote.head, destination) != uid
         or uid >= len(vote.local_hotkeys)
@@ -294,6 +296,11 @@ def recheck_treasury_vote(
     _require_known_custody(
         state.coldkeys, (uid for uid, weight in encoded if weight > 0)
     )
+    if plan.route is not None and plan.route.uid == validator_uid:
+        raise EmissionBlocked(
+            "owner_vote_vector_invalid",
+            "Treasury recipient is the emitting validator",
+        )
     if (
         plan.route is not None
         and treasury_uid(state, plan.route.destination) != plan.route.uid

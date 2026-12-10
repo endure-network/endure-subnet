@@ -22,6 +22,7 @@ from endure.protocol.consensus_policy import (
     normalize_genesis_hash,
 )
 from endure.runtime.treasury_config import (
+    SCALE_DECODE_ERRORS,
     TREASURY_CHANNEL,
     TreasuryConfig,
     TreasuryConfigError,
@@ -30,6 +31,7 @@ from endure.runtime.treasury_config import (
     TreasuryReadError,
     TreasuryRecord,
     TreasuryShares,
+    is_account,
     owner_controls_hotkey,
     read_treasury_record,
     recipient_voted,
@@ -142,7 +144,15 @@ def _at_finalized_head(
         head = chain.get_block_hash(block)
     genesis = normalize_genesis_hash(chain.get_block_hash(0))
     _require_prepare_authority(chain.chain_endpoint, args, genesis)
-    record = read_treasury_record(chain, args.netuid, (block, head))
+    # Only ``read`` reports the active recipient's history. Preflight and
+    # revoke need just the channel and its owner; update checks the proposed
+    # recipient itself, so a history outage cannot hold up a revocation.
+    record = read_treasury_record(
+        chain,
+        args.netuid,
+        (block, head),
+        include_recipient_voted=args.action == "read",
+    )
     snapshot = record.snapshot
     owner_hotkey, owner_coldkey = snapshot.owner_hotkey, snapshot.owner_coldkey
     if not owner_hotkey or not owner_coldkey:
@@ -246,14 +256,23 @@ def _update_preflight(
     )
     if facts is None or facts.block != block:
         raise TreasuryReadError("missing finalized validator facts")
+    snapshot = record.snapshot
     hotkeys = facts.hotkeys
     vectors = (facts.coldkeys, facts.validator_permit, facts.active, facts.total_stake)
     kappa = facts.kappa
     if (
         not hotkeys
-        or list(hotkeys) != list(record.snapshot.hotkeys)
+        or (facts.owner_hotkey, facts.owner_coldkey)
+        != (snapshot.owner_hotkey, snapshot.owner_coldkey)
+        or list(hotkeys) != list(snapshot.hotkeys)
         or any(vector is None or len(vector) != len(hotkeys) for vector in vectors)
-        or not isinstance(kappa, int)
+        or list(facts.coldkeys) != list(snapshot.coldkeys)
+        # Custody exclusivity and the Kappa stake sum need every UID's keys,
+        # permit and activity, not just the ones that decoded.
+        or not all(map(is_account, facts.coldkeys))
+        or any(type(flag) is not bool for flag in facts.validator_permit)
+        or any(type(flag) is not bool for flag in facts.active)
+        or type(kappa) is not int
         or not 0 < kappa <= _U16_MAX
     ):
         raise TreasuryReadError("incomplete finalized validator stake evidence")
@@ -324,7 +343,8 @@ def _recipient_preflight(
             "the custody coldkey must auto-stake to the owner validator "
             f"{owner_hotkey} on this subnet (set_coldkey_auto_stake_hotkey)"
         )
-    if _storage(chain, "CollateralLockShare", [netuid], block) != 0:
+    lock_share = _storage(chain, "CollateralLockShare", [netuid], block)
+    if type(lock_share) is not int or lock_share != 0:
         raise TreasuryConfigError(
             "collateral lock share must be 0: locked collateral stays on the "
             "treasury hotkey instead of reaching the owner validator"
@@ -408,7 +428,13 @@ def main(
             raise TreasuryConfigError("netuid must be a non-root subnet below 4096")
         with closing(connect(network=args.network)) as chain:
             _at_finalized_head(chain, args, config)
-    except (TreasuryReadError, SubstrateRequestException, OSError, ValueError) as error:
+    except (
+        TreasuryReadError,
+        SubstrateRequestException,
+        OSError,
+        ValueError,
+        *SCALE_DECODE_ERRORS,
+    ) as error:
         print(f"treasury: {safe_error(error)}", file=sys.stderr)
         return 1
     return 0

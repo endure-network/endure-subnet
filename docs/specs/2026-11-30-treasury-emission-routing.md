@@ -113,8 +113,12 @@ All checks use one finalized head:
   the level that more than Kappa of that stake supports, so an under-upgraded
   split pays the treasury nothing and costs the upgraded validators trust. The
   tool reads stake, permits, activity, and Kappa from the chain. Each declared
-  validator's protocol key is the operator's claim; establish it separately,
-  for example from the version key of its latest weights extrinsic.
+  validator's upgrade is the operator's claim. Version key `2046` alone does not
+  establish it: the earlier testnet-only build submits the same key. Count a
+  validator only when its latest weights extrinsic carries key `2046` and it
+  runs the approved routing release, shown by its `/health` `content_revision`
+  matching `python -m scripts.content_revision` on the approved checkout or by
+  its operator confirming the approved image digest.
 
 ```bash
 python -m scripts.treasury_preview preview --earned-bps 200 --treasury-bps 8000

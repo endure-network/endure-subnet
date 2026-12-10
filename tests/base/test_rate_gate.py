@@ -4,22 +4,27 @@ import copy
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
+from itertools import islice
 from unittest.mock import MagicMock
 
 import bittensor as bt
 import pytest
+from async_substrate_interface.sync_substrate import QueryMapResult
 
+from endure.base import rate_gate
 from endure.base.rate_gate import (
     AdaptiveRpcGate,
     ChainRpcRestartRequired,
     ChainRpcStalled,
     GatedSubtensor,
     PacedSyncConnection,
+    QueryMapLimitExceeded,
     RateLimited,
     RpcGenerationAlreadyBound,
     RpcLimiterInstallError,
     RpcMessageLimiter,
     RpcPriority,
+    WeightEvidenceLimitExceeded,
     install_rpc_message_limiter,
 )
 
@@ -363,7 +368,68 @@ class TestAdaptiveRpcGate:
         assert clock.sleeps == [pytest.approx(0.9)]
 
 
-class _Substrate:
+class PagedStorageMap:
+    """Serve one storage map as SDK ``QueryMapResult`` pages, recording reads.
+
+    Each result keeps a live ``substrate`` back-reference, as the SDK's does:
+    iterating one fetches the next page through ``query_map`` on the caller's
+    thread, which the recorded thread names expose.
+    """
+
+    def __init__(self, entries: list[tuple[object, object]]) -> None:
+        self.entries = entries
+        self.reads: list[tuple[str, str | None]] = []
+        self.queries: set[tuple[str, str, tuple[int | str, ...], str]] = set()
+        self.before_page: Callable[[int], None] | None = None
+
+    def query_map(
+        self,
+        *,
+        module: str,
+        storage_function: str,
+        params: list[int | str],
+        block_hash: str,
+        page_size: int,
+        max_results: int,
+        start_key: str | None = None,
+        ignore_decoding_errors: bool = False,
+    ) -> QueryMapResult:
+        assert page_size == max_results and not ignore_decoding_errors
+        page_number = len(self.reads)
+        self.reads.append((threading.current_thread().name, start_key))
+        self.queries.add((module, storage_function, tuple(params), block_hash))
+        if self.before_page is not None:
+            self.before_page(page_number)
+        offset = 0 if start_key is None else int(start_key) + 1
+        page = self.entries[offset : offset + page_size]
+        return QueryMapResult(
+            records=[[key, value] for key, value in page],
+            page_size=page_size,
+            substrate=self,
+            module=module,
+            storage_function=storage_function,
+            params=params,
+            block_hash=block_hash,
+            last_key=str(offset + len(page) - 1) if page else None,
+            max_results=max_results,
+        )
+
+    def gated(self) -> bool:
+        """Every page was read on the gate's worker thread."""
+        return all(
+            name.startswith("chain-rpc-generation") for name, _start in self.reads
+        )
+
+
+class _Substrate(PagedStorageMap):
+    def __init__(self) -> None:
+        super().__init__(
+            [
+                ("epoch-1", [("validator", 81, "0x" + ("ab" * 311), 42)]),
+                ("epoch-2", [("validator", 89, "beef", 43)]),
+            ]
+        )
+
     def get_chain_finalised_head(self) -> str:
         return "finalized-hash"
 
@@ -383,31 +449,6 @@ class _Substrate:
                 }
             }
         ]
-
-    def query_map(
-        self,
-        *,
-        module: str,
-        storage_function: str,
-        params: list[int],
-        block_hash: str,
-        page_size: int,
-        max_results: int,
-    ) -> MagicMock:
-        assert module == "SubtensorModule"
-        assert storage_function == "TimelockedWeightCommits"
-        assert params == [1]
-        assert block_hash == "hash-90"
-        assert page_size == 100
-        assert max_results == 101
-        result = MagicMock()
-        result.__iter__.return_value = iter(
-            [
-                ("epoch-1", [("validator", 81, "0x" + ("ab" * 311), 42)]),
-                ("epoch-2", [("validator", 89, "beef", 43)]),
-            ]
-        )
-        return result
 
 
 class _Delegate(bt.Subtensor):
@@ -605,32 +646,122 @@ def test_gated_subtensor_caches_only_a_successful_genesis_read() -> None:
     assert reads == [0, 0, 0, 90, 90]
 
 
-def test_gated_subtensor_rejects_truncated_commitment_evidence(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    delegate = _Delegate()
-    result = MagicMock()
-    result.__iter__.return_value = iter(
-        [(f"epoch-{epoch}", []) for epoch in range(101)]
+def _virtual_gate(*, operation_timeout_seconds: float = 90) -> AdaptiveRpcGate:
+    """A gate whose pacing advances a virtual clock instead of sleeping."""
+    clock = _Clock()
+    return AdaptiveRpcGate(
+        clock=clock,
+        sleeper=clock.sleep,
+        operation_timeout_seconds=operation_timeout_seconds,
     )
-    monkeypatch.setattr(delegate.substrate, "query_map", MagicMock(return_value=result))
-    subtensor = GatedSubtensor(delegate, AdaptiveRpcGate())
 
-    with pytest.raises(RuntimeError, match="commitment evidence limit"):
+
+def test_gated_subtensor_rejects_truncated_commitment_evidence() -> None:
+    delegate = _Delegate()
+    delegate.substrate.entries = [(f"epoch-{epoch}", []) for epoch in range(101)]
+    subtensor = GatedSubtensor(delegate, _virtual_gate())
+
+    with pytest.raises(WeightEvidenceLimitExceeded, match="commitment evidence"):
         subtensor.timelocked_weight_commits_at(netuid=1, block=90)
 
+    assert [start for _name, start in delegate.substrate.reads] == [None, "99"]
+    assert delegate.substrate.gated()
 
-def test_gated_subtensor_accepts_complete_100_epoch_commitment_evidence(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+
+def test_gated_subtensor_accepts_complete_100_epoch_commitment_evidence() -> None:
     delegate = _Delegate()
-    result = MagicMock()
-    records = [(f"epoch-{epoch}", []) for epoch in range(100)]
-    result.__iter__.return_value = iter(records)
-    monkeypatch.setattr(delegate.substrate, "query_map", MagicMock(return_value=result))
-    subtensor = GatedSubtensor(delegate, AdaptiveRpcGate())
+    delegate.substrate.entries = [(f"epoch-{epoch}", []) for epoch in range(100)]
+    subtensor = GatedSubtensor(delegate, _virtual_gate())
 
     assert subtensor.timelocked_weight_commits_at(netuid=1, block=90) == ()
+    # A full page needs one more (gated) read to show it was the last.
+    assert [start for _name, start in delegate.substrate.reads] == [None, "99"]
+    assert delegate.substrate.gated()
+
+
+@pytest.mark.parametrize(
+    ("entries", "starts"),
+    [
+        pytest.param(0, [None], id="empty"),
+        pytest.param(1, [None], id="short-first-page"),
+        pytest.param(4, [None, "1", "3"], id="full-pages"),
+        pytest.param(5, [None, "1", "3"], id="short-last-page"),
+    ],
+)
+def test_gated_query_map_reads_every_page_on_the_gate_worker(
+    monkeypatch: pytest.MonkeyPatch, entries: int, starts: list[str | None]
+) -> None:
+    monkeypatch.setattr(rate_gate, "_QUERY_MAP_PAGE_SIZE", 2)
+    delegate = _Delegate()
+    delegate.substrate.entries = [(f"key-{n}", n) for n in range(entries)]
+    subtensor = GatedSubtensor(delegate, _virtual_gate())
+
+    records = list(subtensor.query_map("Module", "Map", [7], 90))
+
+    assert records == delegate.substrate.entries
+    assert [start for _name, start in delegate.substrate.reads] == starts
+    assert delegate.substrate.queries == {("Module", "Map", (7,), "hash-90")}
+    assert delegate.substrate.gated()
+
+
+def test_gated_query_map_reads_only_the_pages_a_caller_consumes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(rate_gate, "_QUERY_MAP_PAGE_SIZE", 2)
+    delegate = _Delegate()
+    delegate.substrate.entries = [(f"key-{n}", n) for n in range(5)]
+    subtensor = GatedSubtensor(delegate, _virtual_gate())
+
+    assert subtensor.query_map("Module", "Map", [7], 90) is not None
+    assert delegate.substrate.reads == []
+    assert len(list(islice(subtensor.query_map("Module", "Map", [7], 90), 2))) == 2
+    assert len(delegate.substrate.reads) == 1
+    assert delegate.substrate.gated()
+
+
+@pytest.mark.parametrize("failure", ["throttled", "stalled"])
+def test_gated_query_map_later_page_failure_surfaces_the_gate_signal(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    monkeypatch.setattr(rate_gate, "_QUERY_MAP_PAGE_SIZE", 2)
+    delegate = _Delegate()
+    delegate.substrate.entries = [(f"key-{n}", n) for n in range(5)]
+    release = threading.Event()
+
+    def second_page_fails(page: int) -> None:
+        if page == 1 and failure == "throttled":
+            raise RuntimeError("HTTP 429 Too Many Requests")
+        if page == 1:
+            release.wait(timeout=10)
+
+    delegate.substrate.before_page = second_page_fails
+    subtensor = GatedSubtensor(delegate, _virtual_gate(operation_timeout_seconds=1))
+    seen: list[tuple[object, object]] = []
+
+    try:
+        with pytest.raises(RateLimited if failure == "throttled" else ChainRpcStalled):
+            seen.extend(subtensor.query_map("Module", "Map", [7], 90))
+    finally:
+        release.set()
+
+    assert seen == delegate.substrate.entries[:2]
+    assert len(delegate.substrate.reads) == 2
+    assert delegate.substrate.gated()
+
+
+def test_gated_query_map_refuses_a_map_past_its_page_backstop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(rate_gate, "_QUERY_MAP_PAGE_SIZE", 1)
+    monkeypatch.setattr(rate_gate, "_MAX_QUERY_MAP_PAGES", 2)
+    delegate = _Delegate()
+    delegate.substrate.entries = [(f"key-{n}", n) for n in range(3)]
+    subtensor = GatedSubtensor(delegate, _virtual_gate())
+
+    with pytest.raises(QueryMapLimitExceeded, match="Module.Map"):
+        list(subtensor.query_map("Module", "Map", [7], 90))
+
+    assert len(delegate.substrate.reads) == 2
 
 
 def test_deepcopy_gated_subtensor_preserves_live_transport() -> None:

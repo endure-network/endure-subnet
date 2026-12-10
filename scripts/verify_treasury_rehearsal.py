@@ -147,6 +147,16 @@ class AutoStake(Evidence):
     incentive_alpha_rao: Positive
 
 
+class Payout(Evidence):
+    """The treasury's AutoStakeAdded events found at the window's epoch block.
+
+    Every window records the scan; an unpaid window records no event.
+    """
+
+    block: U32
+    events: Annotated[tuple[AutoStake, ...], Field(max_length=1)]
+
+
 class RecipientState(Evidence):
     """Treasury UID facts at the finalized block the window's policy was read at.
 
@@ -259,7 +269,7 @@ class Window(Evidence):
     recipient_state: RecipientState
     before: AlphaSample
     after: AlphaSample
-    auto_stake: AutoStake | None = None
+    payout: Payout
 
 
 class Revoke(Evidence):
@@ -276,7 +286,7 @@ class Drain(Evidence):
 
 
 class Manifest(Evidence):
-    schema_version: Annotated[int, Field(ge=3, le=3)]
+    schema_version: Annotated[int, Field(ge=4, le=4)]
     chain: Chain
     blocks: tuple[Block, ...]
     candidate: Candidate
@@ -294,7 +304,7 @@ class WindowReport(Evidence):
     candidate_row: CandidateRow
     encoded_buckets: Buckets
     recipient_permit: bool
-    auto_stake: AutoStake | None
+    payout: Payout
     stake_growth_alpha_rao: int
     outside_observed_buckets: tuple[Buckets | None, ...]
 
@@ -535,7 +545,7 @@ def _check_window(window: Window, manifest: Manifest) -> WindowReport:
             f"{phase}: wrong owner-validator stake position or endpoint block",
         )
     growth = window.after.balance_alpha_rao - window.before.balance_alpha_rao
-    _check_auto_stake(window, manifest, active, growth)
+    _check_payout(window, manifest, active, growth)
     _check_recipient(window, phase)
     require(
         (row.treasury_pre_clip > 0) == active
@@ -552,7 +562,7 @@ def _check_window(window: Window, manifest: Manifest) -> WindowReport:
         candidate_row=row,
         encoded_buckets=buckets,
         recipient_permit=window.recipient_state.validator_permit,
-        auto_stake=window.auto_stake,
+        payout=window.payout,
         stake_growth_alpha_rao=growth,
         outside_observed_buckets=tuple(
             None if v.targets is None else _buckets(v.targets, window, registry)
@@ -561,26 +571,36 @@ def _check_window(window: Window, manifest: Manifest) -> WindowReport:
     )
 
 
-def _check_auto_stake(
+def _check_payout(
     window: Window, manifest: Manifest, active: bool, growth: int
 ) -> None:
-    event = window.auto_stake
-    if event is None:
-        require(not active, f"{window.phase}: missing AutoStakeAdded at the epoch")
-        return
-    require(active, f"{window.phase}: treasury paid while not routed")
+    payout = window.payout
     require(
-        (event.block, event.netuid) == (window.epoch_block, manifest.chain.netuid)
-        and (event.destination, event.hotkey, event.owner)
-        == (
-            manifest.stake_position.hotkey,
-            manifest.position.hotkey,
-            manifest.position.coldkey,
-        ),
-        f"{window.phase}: AutoStakeAdded is not the treasury's pay to the owner validator",
+        payout.block == window.epoch_block,
+        f"{window.phase}: payout not observed at the window's epoch block",
     )
     require(
-        growth + STAKE_ROUNDING_RAO >= event.incentive_alpha_rao,
+        active or not payout.events, f"{window.phase}: treasury paid while not routed"
+    )
+    require(
+        not active or bool(payout.events),
+        f"{window.phase}: missing AutoStakeAdded at the epoch",
+    )
+    for event in payout.events:
+        require(
+            (event.block, event.netuid) == (window.epoch_block, manifest.chain.netuid)
+            and (event.destination, event.hotkey, event.owner)
+            == (
+                manifest.stake_position.hotkey,
+                manifest.position.hotkey,
+                manifest.position.coldkey,
+            ),
+            f"{window.phase}: AutoStakeAdded is not the treasury's pay to the owner validator",
+        )
+    # Dividends may add to custody's stake; an unpaid window must not lose any.
+    paid = sum(event.incentive_alpha_rao for event in payout.events)
+    require(
+        growth + STAKE_ROUNDING_RAO >= paid,
         f"{window.phase}: owner-validator stake grew less than the auto-staked pay",
     )
 
@@ -720,13 +740,14 @@ def verify(manifest: Manifest, expected: Expected) -> Report:
 
 
 COLLECTION: Final = """\
-Use --schema for the v3 JSON fields. Keep the underlying finalized RPC records,
+Use --schema for the v4 JSON fields. Keep the underlying finalized RPC records,
 epoch traces, confirmed intent records, and process/container evidence for review.
 Use lowercase 0x-prefixed public AccountIds and chain hashes. Capture candidate
 Weights/LastUpdate and the complete UID/hotkey snapshot at the measured epoch, not
 just prepared targets. Record the successful originating extrinsic and, for CR4,
 the matching reveal event at installation. Pin all candidate evidence heights.
-Record each paid epoch's AutoStakeAdded event and custody's stake on the owner
+Record every window's payout scan at its epoch block: the treasury's
+AutoStakeAdded event, or none when unpaid. Record custody's stake on the owner
 validator at each endpoint. At each policy block, record the treasury UID's
 permit, own stake, BlockAtRegistration, per-mechanism LastUpdate and weight-row
 length, and its queued CR2/CR4 commits. Record the outside StakeAdded event that
@@ -745,10 +766,10 @@ def main() -> int:
     )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument(
-        "manifest", nargs="?", type=Path, help="one v3 JSON evidence manifest"
+        "manifest", nargs="?", type=Path, help="one v4 JSON evidence manifest"
     )
     mode.add_argument(
-        "--schema", action="store_true", help="print the v3 JSON Schema and exit"
+        "--schema", action="store_true", help="print the v4 JSON Schema and exit"
     )
     parser.add_argument(
         "--expected-source-sha", help="approved full Git SHA (40 lowercase hex digits)"
