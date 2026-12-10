@@ -33,9 +33,13 @@ hotkey must also have no `WeightCommits` or `TimelockedWeightCommits` entry.
 Registration sets `LastUpdate` to the registration block. Every later set or
 commit (direct, delegated, CR2 or CR4) writes the row or moves `LastUpdate`. A
 commit stays queued until it is revealed or expires. If any fact shows a vote,
-or the chain can't show all four (an unsupported runtime or malformed
-evidence), the vote uses the legacy split with status `recipient_ineligible`. Only finalized state counts, so a recipient's vote takes
-effect at the first planned vote after it finalizes.
+or the chain can't show all four, the vote uses the legacy split with status
+`recipient_ineligible`. Unsupported, undecodable, malformed or oversized
+history (more than 100 queued commit epochs, or a commit map that can't be
+read to its end) and heights after the finalized block count as a vote; a
+failed or throttled history read blocks the vote with
+`treasury_config_unavailable` instead. Only finalized state counts, so a
+recipient's vote takes effect at the first planned vote after it finalizes.
 
 ## Configuration and precedence
 

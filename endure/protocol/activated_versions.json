@@ -291,8 +291,8 @@
     }
   ],
   "current_lease": {
-    "authority_sha256": "bca8fc43c37eb766e30128b9f1902b935cd47455c43e64dc7feedd16f375a0a1",
-    "digest": "9022eddec598fd9b166f8e69670854c6f785a482fd40803521562fadb7c0a29b",
+    "authority_sha256": "c88c2cee8fafc8d2e3d70f8940e11bd96824b796b9829807bf54b893f707c11b",
+    "digest": "f076c491284d7d7ef5e827071c6989b3f7ab74a9df6d6f223c9aec3fe22b1a2a",
     "holder": "fix/sn30-treasury-flagship-review",
     "key": 2046
   },

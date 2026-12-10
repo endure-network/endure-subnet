@@ -8,6 +8,7 @@ from typing import Final
 
 import bittensor as bt
 import pytest
+from scalecodec.exceptions import RemainingScaleBytesNotEmptyException
 from scalecodec.utils.ss58 import ss58_encode
 
 from endure.base import rate_gate
@@ -43,6 +44,8 @@ class _TreasuryChain(bt.Subtensor):
     def __init__(self, commits: list[tuple[object, object]]) -> None:
         self.substrate = PagedStorageMap(commits)
         self.read_threads: list[str] = []
+        # A finalized storage read that raises, by storage name.
+        self.read_error: tuple[str, Exception] | None = None
 
     def close(self) -> None:
         return None
@@ -68,6 +71,8 @@ class _TreasuryChain(bt.Subtensor):
     ) -> SimpleNamespace:
         assert block == BLOCK
         self.read_threads.append(threading.current_thread().name)
+        if self.read_error is not None and self.read_error[0] == name:
+            raise self.read_error[1]
         value = {
             "ChannelCommitmentOf": {
                 "block": BLOCK - 1,
@@ -110,45 +115,64 @@ class _VirtualClock:
         self.now += seconds
 
 
-def _read(chain: _TreasuryChain) -> bool | None:
+def _gate() -> AdaptiveRpcGate:
     # Pacing advances a virtual clock; a stalled page still meets a real deadline.
     clock = _VirtualClock()
-    gate = AdaptiveRpcGate(
+    return AdaptiveRpcGate(
         clock=clock, sleeper=clock.sleep, operation_timeout_seconds=1
     )
-    record = read_treasury_record(GatedSubtensor(chain, gate), NETUID, (BLOCK, HEAD))
+
+
+def _read(chain: _TreasuryChain, gate: AdaptiveRpcGate | None = None) -> bool | None:
+    record = read_treasury_record(
+        GatedSubtensor(chain, gate or _gate()), NETUID, (BLOCK, HEAD)
+    )
     assert record.status == "active"
     return record.recipient_voted
 
 
 @pytest.mark.parametrize(
-    ("commits", "voted", "starts"),
+    ("commits", "served", "voted", "starts"),
     [
-        pytest.param(_commits(), False, [None], id="empty-map"),
-        pytest.param(_commits(VALIDATOR), False, [None], id="short-first-page"),
-        pytest.param(_commits(*[VALIDATOR] * 3), False, [None, "1"], id="pages"),
+        pytest.param(_commits(), None, False, [None], id="empty-map"),
+        # Only an empty page or a missing cursor ends the map.
+        pytest.param(_commits(VALIDATOR), None, False, [None, "0"], id="short-page"),
+        pytest.param(
+            _commits(*[VALIDATOR] * 3), None, False, [None, "1", "2"], id="pages"
+        ),
+        # A one-record page with a cursor is not the last: page two is read.
+        pytest.param(
+            _commits(VALIDATOR, RECIPIENT),
+            1,
+            True,
+            [None, "0"],
+            id="recipient-after-a-short-page",
+        ),
         # Found on the second page: the third is never read.
         pytest.param(
             _commits(VALIDATOR, VALIDATOR, RECIPIENT, VALIDATOR, VALIDATOR),
+            None,
             True,
             [None, "1"],
             id="recipient-on-a-later-page",
         ),
         # Four epochs exceed a bound of three: two pages, never the whole map.
         pytest.param(
-            _commits(*[VALIDATOR] * 10), True, [None, "1"], id="past-the-bound"
+            _commits(*[VALIDATOR] * 10), None, True, [None, "1"], id="past-the-bound"
         ),
     ],
 )
 def test_recipient_history_pages_run_on_the_gate_worker(
     monkeypatch: pytest.MonkeyPatch,
     commits: list[tuple[object, object]],
+    served: int | None,
     voted: bool,
     starts: list[str | None],
 ) -> None:
     monkeypatch.setattr(rate_gate, "_QUERY_MAP_PAGE_SIZE", 2)
     monkeypatch.setattr(treasury_config, "_MAX_COMMIT_EPOCHS", 3)
     chain = _TreasuryChain(commits)
+    chain.substrate.served_per_page = served
 
     assert _read(chain) is voted
     assert [start for _name, start in chain.substrate.reads] == starts
@@ -188,3 +212,58 @@ def test_a_failed_later_history_page_propagates_the_gate_signal(
 
     assert len(chain.substrate.reads) == 2
     assert chain.substrate.gated()
+
+
+@pytest.mark.parametrize(
+    ("page_size", "stall", "starts"),
+    [
+        pytest.param(1, False, [None, "0", "1"], id="page-backstop"),
+        # Refused at the first repeated cursor, before the backstop.
+        pytest.param(2, True, [None, "1"], id="stalled-cursor"),
+    ],
+)
+def test_a_commit_map_it_cannot_read_to_its_end_counts_as_a_vote(
+    monkeypatch: pytest.MonkeyPatch,
+    page_size: int,
+    stall: bool,
+    starts: list[str | None],
+) -> None:
+    monkeypatch.setattr(rate_gate, "_QUERY_MAP_PAGE_SIZE", page_size)
+    monkeypatch.setattr(rate_gate, "_MAX_QUERY_MAP_PAGES", 3)
+    chain = _TreasuryChain(_commits(*[VALIDATOR] * 5))
+    chain.substrate.stall_cursor = stall
+
+    assert _read(chain) is True
+    assert [start for _name, start in chain.substrate.reads] == starts
+    assert chain.substrate.gated()
+
+
+@pytest.mark.parametrize("storage_name", ["LastUpdate", "TimelockedWeightCommits"])
+def test_a_decode_error_naming_type_429_is_a_vote_not_a_throttle(
+    storage_name: str,
+) -> None:
+    # SCALE errors name runtime type ids: type 429 is not an HTTP 429.
+    error = RemainingScaleBytesNotEmptyException(
+        "Decoding <scale_info::429> - Current offset: 8 / length: 9"
+    )
+    chain = _TreasuryChain(_commits(VALIDATOR))
+
+    def undecodable_page(_page: int) -> None:
+        raise error
+
+    if storage_name == "TimelockedWeightCommits":
+        chain.substrate.before_page = undecodable_page
+    else:
+        chain.read_error = (storage_name, error)
+    gate = _gate()
+
+    assert _read(chain, gate) is True
+    assert gate.snapshot().rate_limited_total == 0
+
+
+def test_the_page_backstop_outlasts_the_commit_epoch_bound() -> None:
+    # A full-page node reaches the epoch bound before the page backstop.
+    assert (
+        rate_gate._QUERY_MAP_PAGE_SIZE * rate_gate._MAX_QUERY_MAP_PAGES
+        > treasury_config._MAX_COMMIT_EPOCHS
+    )

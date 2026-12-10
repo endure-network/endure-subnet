@@ -683,6 +683,18 @@ def test_unpaid_window_allows_dividends_but_no_stake_loss(
     assert report.windows[index].payout.events == ()
     assert report.windows[index].stake_growth_alpha_rao == 3 * ALPHA
 
-    _replace(evidence, f"windows.{index}.after.balance_alpha_rao", 4 * ALPHA)
+    # The auto-stake rounding allowance covers pay only, not a 1-rao loss.
+    _replace(evidence, f"windows.{index}.after.balance_alpha_rao", 5 * ALPHA - 1)
     with pytest.raises(EvidenceError, match="grew less than"):
+        verify(_parse(evidence), expected)
+
+
+def test_rejects_a_recipient_registered_after_the_policy_block(
+    evidence: Record, expected: Expected
+) -> None:
+    # Registration writes LastUpdate, so both read one block past the policy.
+    _replace(evidence, "windows.2.recipient_state.block_at_registration", 16)
+    _replace(evidence, "windows.2.recipient_state.last_update_blocks", [16])
+
+    with pytest.raises(EvidenceError, match="registered after the policy block"):
         verify(_parse(evidence), expected)

@@ -404,6 +404,11 @@ def test_any_recipient_vote_or_commit_returns_to_the_legacy_vote(
         pytest.param("account_hex", False, id="0x-hex-account"),
         pytest.param("truncated", False, id="truncated-address"),
         pytest.param("reordered", False, id="reordered-entry"),
+        # An unrelated signer still needs the whole (SS58, int, str, int) entry.
+        pytest.param("signer_only", False, id="signer-only-entry"),
+        pytest.param("account_height", False, id="account-in-a-height-field"),
+        pytest.param("bool_height", False, id="bool-height"),
+        pytest.param("bytes_commitment", False, id="bytes-commitment"),
     ],
 )
 def test_cr4_commit_counts_only_a_canonical_signer(
@@ -427,6 +432,10 @@ def test_cr4_commit_counts_only_a_canonical_signer(
         "account_hex": (f"0x{account}", 950, "0x02", 9),
         "truncated": (recipient[:-1], 950, "0x02", 9),
         "reordered": (950, recipient, "0x02", 9),
+        "signer_only": (chain.hotkeys[3],),
+        "account_height": (chain.hotkeys[3], recipient, "0x02", 9),
+        "bool_height": (chain.hotkeys[3], True, "0x02", 9),
+        "bytes_commitment": (chain.hotkeys[3], 950, b"\x02", 9),
     }[signer]
     chain.histories[0]["TimelockedWeightCommits"] = [entry]
     chain.finalize(chain.update_text(200, 8000))

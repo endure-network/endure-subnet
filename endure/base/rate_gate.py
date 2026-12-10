@@ -18,6 +18,7 @@ from typing import Protocol, TypedDict, runtime_checkable
 import bittensor as bt
 
 from endure.base.cr4_schedule import Cr4EpochSchedule, cr4_reveal_deadline_block
+from endure.protocol.chain_evidence import SCALE_DECODE_ERRORS, UnprovableStorageMap
 
 _MIN_ADAPTIVE_RATE = 1.0 / 60.0
 _MAX_RETRY_AFTER_SECONDS = 60.0
@@ -25,7 +26,8 @@ _CR4_REVEAL_EVENT_ATTRIBUTE_COUNT = 2
 _MAX_COMMITMENT_EPOCHS = 100
 # Storage maps are read one gated page at a time. Callers bound their own
 # reads (commitment evidence stops after _MAX_COMMITMENT_EPOCHS + 1 entries);
-# the page ceiling is a backstop for a caller that does not.
+# the page ceiling is a backstop for a caller that does not, or for a node
+# that serves short pages.
 _QUERY_MAP_PAGE_SIZE = 100
 _MAX_QUERY_MAP_PAGES = 16
 # Generous per-operation ceiling: a legitimate gated operation fans out to at
@@ -150,10 +152,6 @@ class RpcGenerationAlreadyBound(RuntimeError):
 
 
 class WeightEvidenceLimitExceeded(RuntimeError):
-    pass
-
-
-class QueryMapLimitExceeded(RuntimeError):
     pass
 
 
@@ -475,6 +473,9 @@ class AdaptiveRpcGate:
 
 
 def _is_rate_limited(error: Exception) -> bool:
+    # Decode errors cite SCALE type ids, such as 429, and are never a throttle.
+    if isinstance(error, SCALE_DECODE_ERRORS):
+        return False
     message = " ".join(str(argument) for argument in error.args)
     if "-32029" in message:
         return True
@@ -629,7 +630,9 @@ class GatedSubtensor(bt.Subtensor):
         """Read a storage map at one block, one gated operation per page.
 
         Pages are fetched as the caller iterates, so a caller that stops
-        early (or bounds its read) spends no further RPCs.
+        early (or bounds its read) spends no further RPCs. A cursor that stops
+        advancing, or a map past the page backstop, raises
+        UnprovableStorageMap.
         """
         return self._map_entries(
             self._weight_evidence_delegate(),
@@ -673,15 +676,19 @@ class GatedSubtensor(bt.Subtensor):
                 records = tuple((key, value) for key, value in page.records)
                 return pinned, records, page.last_key
 
-            block_hash, records, start_key = self._gate.call(
+            block_hash, records, last_key = self._gate.call(
                 self._priority.get(), read_page, operation_name=operation_name
             )
+            # The SDK sets each non-empty page's cursor to its last key, so
+            # only an empty page or a missing cursor proves the end; a short
+            # page with a cursor may not be the last one.
+            if records and last_key is not None and last_key == start_key:
+                raise UnprovableStorageMap(f"{module}.{name} cursor did not advance")
             yield from records
-            # A short page, or one with no last key, ends the map. The SDK's
-            # iterator would spend one more (ungated) read to learn that.
-            if len(records) < _QUERY_MAP_PAGE_SIZE or start_key is None:
+            if not records or last_key is None:
                 return
-        raise QueryMapLimitExceeded(
+            start_key = last_key
+        raise UnprovableStorageMap(
             f"{module}.{name} has more than {_MAX_QUERY_MAP_PAGES} pages"
         )
 

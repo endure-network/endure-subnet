@@ -12,6 +12,7 @@ from contextlib import closing
 import bittensor as bt
 from async_substrate_interface.errors import SubstrateRequestException
 
+from endure.protocol.chain_evidence import SCALE_DECODE_ERRORS
 from endure.protocol.consensus_policy import (
     LOCAL_CHAIN_HOSTS,
     MAINNET_GENESIS_HASH,
@@ -22,7 +23,6 @@ from endure.protocol.consensus_policy import (
     normalize_genesis_hash,
 )
 from endure.runtime.treasury_config import (
-    SCALE_DECODE_ERRORS,
     TREASURY_CHANNEL,
     TreasuryConfig,
     TreasuryConfigError,
@@ -287,7 +287,10 @@ def _update_preflight(
         if facts.validator_permit[uid] is True and facts.active[uid] is True
     }
     declared = tuple(dict.fromkeys(args.upgraded_validator))
-    upgraded = sum(voters.get(hotkey, 0) for hotkey in declared)
+    # A validator never routes to itself, so a declared recipient votes the
+    # legacy split: its stake stays in the total but adds no support.
+    recipient = None if destination is None else destination.hotkey
+    upgraded = sum(voters.get(hotkey, 0) for hotkey in declared if hotkey != recipient)
     total = sum(voters.values())
     report["upgrade"] = dict(
         evidence="declared versions, finalized stake",

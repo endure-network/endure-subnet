@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-import struct
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Final, Literal, Protocol
@@ -18,6 +17,7 @@ from scalecodec.exceptions import (
 )
 from scalecodec.utils.ss58 import is_valid_ss58_address
 
+from endure.protocol.chain_evidence import SCALE_DECODE_ERRORS, UnprovableStorageMap
 from endure.scoring.emission_policy import FULL_BURN_BPS, OWNER_STATE_METAGRAPH_INDICES
 
 TREASURY_CHANNEL: Final = 228
@@ -32,14 +32,6 @@ _SS58_ACCOUNT_LENGTH: Final = 48
 # or expired, so a live map holds a few epochs. A longer one can't be read
 # within a bounded RPC budget and counts as a recipient vote.
 _MAX_COMMIT_EPOCHS: Final = 100
-# What a finalized read raises when the runtime's bytes do not decode as the
-# expected type: deterministic for that block, so unprovable history.
-SCALE_DECODE_ERRORS: Final = (
-    InvalidScaleTypeValueException,
-    RemainingScaleBytesNotEmptyException,
-    struct.error,
-    IndexError,
-)
 # Messages the SDK raises when the finalized runtime's storage metadata has no
 # such function or a different shape; the read itself never reached the chain.
 _SCHEMA_MISMATCH: Final = (
@@ -407,9 +399,10 @@ def recipient_voted(
     the UID's weight row or moves ``LastUpdate``, and a commit stays queued
     until it is revealed or expires. Evidence that cannot show all four facts
     (an unsupported runtime or storage shape, undecodable, malformed or
-    oversized history, or heights after the finalized block) counts as a vote,
-    so the record falls back to the legacy split instead of blocking emission.
-    A failed read (transport, timeout or rate limit) still propagates.
+    oversized history, a commit map read that cannot reach its end, or heights
+    after the finalized block) counts as a vote, so the record falls back to
+    the legacy split instead of blocking emission. A failed read (transport,
+    timeout or rate limit) still propagates.
     """
     try:
         count = _storage_int(chain, "MechanismCountCurrent", [netuid], block)
@@ -426,7 +419,7 @@ def recipient_voted(
             or _commit_queued(chain, index, hotkey, block)
             for index in indices
         )
-    except (TreasurySnapshotError, *SCALE_DECODE_ERRORS):
+    except (TreasurySnapshotError, UnprovableStorageMap, *SCALE_DECODE_ERRORS):
         return True
     except (ValueError, NotImplementedError, SubstrateRequestException) as error:
         if _unsupported(error, "SubtensorModule"):
@@ -476,16 +469,20 @@ def _queued_by(queue: object, hotkey: str) -> bool:
     if not isinstance(queue, (list, tuple)):
         raise TreasurySnapshotError("malformed timelocked commit queue")
     for entry in queue:
-        # Each entry leads with its signer's account; anything else (raw
-        # bytes, hex, a reordered tuple) cannot show whose commit it is.
-        if (
-            not isinstance(entry, (list, tuple))
-            or not entry
-            or not is_account(signer := entry[0])
-        ):
-            raise TreasurySnapshotError("malformed timelocked commit entry")
-        if signer == hotkey:
-            return True
+        # Subtensor's CR4 entry is (signer, commit block, commitment, reveal
+        # round), decoded as (SS58, int, str, int). Any other shape (raw or hex
+        # accounts, reordered, truncated or retyped fields) cannot show whose
+        # commit it is.
+        match entry:
+            case [signer, commit_block, str(), reveal_round] if (
+                is_account(signer)
+                and type(commit_block) is int
+                and type(reveal_round) is int
+            ):
+                if signer == hotkey:
+                    return True
+            case _:
+                raise TreasurySnapshotError("malformed timelocked commit entry")
     return False
 
 

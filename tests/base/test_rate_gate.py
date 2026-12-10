@@ -18,7 +18,6 @@ from endure.base.rate_gate import (
     ChainRpcStalled,
     GatedSubtensor,
     PacedSyncConnection,
-    QueryMapLimitExceeded,
     RateLimited,
     RpcGenerationAlreadyBound,
     RpcLimiterInstallError,
@@ -27,6 +26,7 @@ from endure.base.rate_gate import (
     WeightEvidenceLimitExceeded,
     install_rpc_message_limiter,
 )
+from endure.protocol.chain_evidence import UnprovableStorageMap
 
 
 @dataclass
@@ -373,7 +373,8 @@ class PagedStorageMap:
 
     Each result keeps a live ``substrate`` back-reference, as the SDK's does:
     iterating one fetches the next page through ``query_map`` on the caller's
-    thread, which the recorded thread names expose.
+    thread, which the recorded thread names expose. Like the SDK, a non-empty
+    page's cursor is its last key and an empty page has none.
     """
 
     def __init__(self, entries: list[tuple[object, object]]) -> None:
@@ -381,6 +382,10 @@ class PagedStorageMap:
         self.reads: list[tuple[str, str | None]] = []
         self.queries: set[tuple[str, str, tuple[int | str, ...], str]] = set()
         self.before_page: Callable[[int], None] | None = None
+        # A node may serve fewer records than asked for, and a broken one
+        # may hand back the start key as the next cursor.
+        self.served_per_page: int | None = None
+        self.stall_cursor = False
 
     def query_map(
         self,
@@ -401,7 +406,11 @@ class PagedStorageMap:
         if self.before_page is not None:
             self.before_page(page_number)
         offset = 0 if start_key is None else int(start_key) + 1
-        page = self.entries[offset : offset + page_size]
+        served = min(page_size, self.served_per_page or page_size)
+        page = self.entries[offset : offset + served]
+        last_key = str(offset + len(page) - 1) if page else None
+        if self.stall_cursor and start_key is not None and page:
+            last_key = start_key
         return QueryMapResult(
             records=[[key, value] for key, value in page],
             page_size=page_size,
@@ -410,7 +419,7 @@ class PagedStorageMap:
             storage_function=storage_function,
             params=params,
             block_hash=block_hash,
-            last_key=str(offset + len(page) - 1) if page else None,
+            last_key=last_key,
             max_results=max_results,
         )
 
@@ -680,20 +689,26 @@ def test_gated_subtensor_accepts_complete_100_epoch_commitment_evidence() -> Non
 
 
 @pytest.mark.parametrize(
-    ("entries", "starts"),
+    ("entries", "served", "starts"),
     [
-        pytest.param(0, [None], id="empty"),
-        pytest.param(1, [None], id="short-first-page"),
-        pytest.param(4, [None, "1", "3"], id="full-pages"),
-        pytest.param(5, [None, "1", "3"], id="short-last-page"),
+        pytest.param(0, None, [None], id="empty"),
+        # Only an empty page or a missing cursor ends the map.
+        pytest.param(1, None, [None, "0"], id="short-first-page"),
+        pytest.param(4, None, [None, "1", "3"], id="full-pages"),
+        pytest.param(5, None, [None, "1", "3", "4"], id="short-last-page"),
+        pytest.param(3, 1, [None, "0", "1", "2"], id="short-nonterminal-pages"),
     ],
 )
 def test_gated_query_map_reads_every_page_on_the_gate_worker(
-    monkeypatch: pytest.MonkeyPatch, entries: int, starts: list[str | None]
+    monkeypatch: pytest.MonkeyPatch,
+    entries: int,
+    served: int | None,
+    starts: list[str | None],
 ) -> None:
     monkeypatch.setattr(rate_gate, "_QUERY_MAP_PAGE_SIZE", 2)
     delegate = _Delegate()
     delegate.substrate.entries = [(f"key-{n}", n) for n in range(entries)]
+    delegate.substrate.served_per_page = served
     subtensor = GatedSubtensor(delegate, _virtual_gate())
 
     records = list(subtensor.query_map("Module", "Map", [7], 90))
@@ -749,19 +764,31 @@ def test_gated_query_map_later_page_failure_surfaces_the_gate_signal(
     assert delegate.substrate.gated()
 
 
-def test_gated_query_map_refuses_a_map_past_its_page_backstop(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("page_size", "stall", "error"),
+    [
+        pytest.param(1, False, "Module.Map has more than 2 pages", id="page-backstop"),
+        pytest.param(2, True, "Module.Map cursor did not advance", id="stalled-cursor"),
+    ],
+)
+def test_gated_query_map_refuses_a_map_it_cannot_read_to_its_end(
+    monkeypatch: pytest.MonkeyPatch, page_size: int, stall: bool, error: str
 ) -> None:
-    monkeypatch.setattr(rate_gate, "_QUERY_MAP_PAGE_SIZE", 1)
+    monkeypatch.setattr(rate_gate, "_QUERY_MAP_PAGE_SIZE", page_size)
     monkeypatch.setattr(rate_gate, "_MAX_QUERY_MAP_PAGES", 2)
     delegate = _Delegate()
-    delegate.substrate.entries = [(f"key-{n}", n) for n in range(3)]
+    delegate.substrate.entries = [(f"key-{n}", n) for n in range(5)]
+    delegate.substrate.stall_cursor = stall
     subtensor = GatedSubtensor(delegate, _virtual_gate())
+    seen: list[tuple[object, object]] = []
 
-    with pytest.raises(QueryMapLimitExceeded, match="Module.Map"):
-        list(subtensor.query_map("Module", "Map", [7], 90))
+    with pytest.raises(UnprovableStorageMap, match=error):
+        seen.extend(subtensor.query_map("Module", "Map", [7], 90))
 
+    # A stalled page's records are never returned.
+    assert seen == delegate.substrate.entries[:2]
     assert len(delegate.substrate.reads) == 2
+    assert delegate.substrate.gated()
 
 
 def test_deepcopy_gated_subtensor_preserves_live_transport() -> None:

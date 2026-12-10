@@ -634,6 +634,18 @@ def test_mainnet_update_binds_the_pinned_owner_on_subnet_30(
         ),
         pytest.param(Snapshot(), (), "more than Kappa", id="no-declared-upgrade"),
         pytest.param(Snapshot(), (PEER,), "more than Kappa", id="minority-upgrade"),
+        # The recipient never routes to itself, so its stake adds no support.
+        pytest.param(
+            replace(
+                Snapshot(),
+                validator_permit=(False, True, True, True),
+                active=(True, True, True, True),
+                total_stake=tuple(Balance.from_rao(r) for r in (0, 250, 300, 450)),
+            ),
+            (RECIPIENT, VALIDATOR),
+            "more than Kappa",
+            id="recipient-declared",
+        ),
         pytest.param(
             replace(Snapshot(), active=(True, False, False, True)),
             (VALIDATOR,),

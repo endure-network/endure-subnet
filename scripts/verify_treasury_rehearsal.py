@@ -597,10 +597,12 @@ def _check_payout(
             ),
             f"{window.phase}: AutoStakeAdded is not the treasury's pay to the owner validator",
         )
-    # Dividends may add to custody's stake; an unpaid window must not lose any.
+    # Dividends may add to custody's stake. Auto-staked pay may land a few rao
+    # short of its event; an unpaid window must not lose any stake.
     paid = sum(event.incentive_alpha_rao for event in payout.events)
+    tolerance = STAKE_ROUNDING_RAO if payout.events else 0
     require(
-        growth + STAKE_ROUNDING_RAO >= paid,
+        growth + tolerance >= paid,
         f"{window.phase}: owner-validator stake grew less than the auto-staked pay",
     )
 
@@ -610,6 +612,10 @@ def _check_recipient(window: Window, phase: Phase) -> None:
     require(
         (state.block, state.uid) == (window.policy.block, window.treasury_uid),
         f"{phase}: recipient state not read at the policy block",
+    )
+    require(
+        state.block_at_registration <= state.block,
+        f"{phase}: treasury hotkey registered after the policy block",
     )
     require(
         len(state.weight_row_entries) == len(state.last_update_blocks)
