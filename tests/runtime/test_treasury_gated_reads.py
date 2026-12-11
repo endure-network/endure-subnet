@@ -238,6 +238,35 @@ def test_a_commit_map_it_cannot_read_to_its_end_counts_as_a_vote(
     assert chain.substrate.gated()
 
 
+@pytest.mark.parametrize(
+    ("commits", "voted", "starts"),
+    [
+        # The recipient's commit is on the page whose values never arrive.
+        pytest.param(
+            _commits(VALIDATOR, VALIDATOR, RECIPIENT),
+            True,
+            [None, "1"],
+            id="keys-without-values",
+        ),
+        # No keys and no cursor: a genuinely empty map still routes.
+        pytest.param(_commits(), False, [None], id="empty-map"),
+    ],
+)
+def test_a_history_page_of_keys_without_values_counts_as_a_vote(
+    monkeypatch: pytest.MonkeyPatch,
+    commits: list[tuple[object, object]],
+    voted: bool,
+    starts: list[str | None],
+) -> None:
+    monkeypatch.setattr(rate_gate, "_QUERY_MAP_PAGE_SIZE", 2)
+    chain = _TreasuryChain(commits)
+    chain.substrate.values_missing_from_page = 1
+
+    assert _read(chain) is voted
+    assert [start for _name, start in chain.substrate.reads] == starts
+    assert chain.substrate.gated()
+
+
 @pytest.mark.parametrize("storage_name", ["LastUpdate", "TimelockedWeightCommits"])
 def test_a_decode_error_naming_type_429_is_a_vote_not_a_throttle(
     storage_name: str,

@@ -679,13 +679,18 @@ class GatedSubtensor(bt.Subtensor):
             block_hash, records, last_key = self._gate.call(
                 self._priority.get(), read_page, operation_name=operation_name
             )
-            # The SDK sets each non-empty page's cursor to its last key, so
-            # only an empty page or a missing cursor proves the end; a short
-            # page with a cursor may not be the last one.
-            if records and last_key is not None and last_key == start_key:
+            # The SDK sets a page's cursor to its last listed key, so only a
+            # page without a cursor ends the map; a short page may not be the
+            # last. A cursor with no records means the node listed keys but
+            # sent no values: moving past it would skip them.
+            if last_key is not None and not records:
+                raise UnprovableStorageMap(
+                    f"{module}.{name} page has keys but no values"
+                )
+            if last_key is not None and last_key == start_key:
                 raise UnprovableStorageMap(f"{module}.{name} cursor did not advance")
             yield from records
-            if not records or last_key is None:
+            if last_key is None:
                 return
             start_key = last_key
         raise UnprovableStorageMap(

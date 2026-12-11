@@ -409,6 +409,11 @@ def test_any_recipient_vote_or_commit_returns_to_the_legacy_vote(
         pytest.param("account_height", False, id="account-in-a-height-field"),
         pytest.param("bool_height", False, id="bool-height"),
         pytest.param("bytes_commitment", False, id="bytes-commitment"),
+        # Its commit block must lie in finalized history: 0..the policy block.
+        pytest.param("at_finalized_block", True, id="commit-at-the-finalized-block"),
+        pytest.param("after_finalized_block", False, id="commit-after-finalized-block"),
+        pytest.param("negative_height", False, id="negative-commit-block"),
+        pytest.param("negative_round", False, id="negative-reveal-round"),
     ],
 )
 def test_cr4_commit_counts_only_a_canonical_signer(
@@ -436,6 +441,11 @@ def test_cr4_commit_counts_only_a_canonical_signer(
         "account_height": (chain.hotkeys[3], recipient, "0x02", 9),
         "bool_height": (chain.hotkeys[3], True, "0x02", 9),
         "bytes_commitment": (chain.hotkeys[3], 950, b"\x02", 9),
+        # ``finalize`` below records the current block as the policy block.
+        "at_finalized_block": (chain.hotkeys[3], chain.block, "0x02", 9),
+        "after_finalized_block": (chain.hotkeys[3], chain.block + 1, "0x02", 9),
+        "negative_height": (chain.hotkeys[3], -1, "0x02", 9),
+        "negative_round": (chain.hotkeys[3], 950, "0x02", -1),
     }[signer]
     chain.histories[0]["TimelockedWeightCommits"] = [entry]
     chain.finalize(chain.update_text(200, 8000))

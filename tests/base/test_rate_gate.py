@@ -382,10 +382,12 @@ class PagedStorageMap:
         self.reads: list[tuple[str, str | None]] = []
         self.queries: set[tuple[str, str, tuple[int | str, ...], str]] = set()
         self.before_page: Callable[[int], None] | None = None
-        # A node may serve fewer records than asked for, and a broken one
-        # may hand back the start key as the next cursor.
+        # A node may serve fewer records than asked for. A broken one may
+        # hand back the start key as the next cursor, or, from some page on,
+        # list keys but send none of their values.
         self.served_per_page: int | None = None
         self.stall_cursor = False
+        self.values_missing_from_page: int | None = None
 
     def query_map(
         self,
@@ -411,6 +413,9 @@ class PagedStorageMap:
         last_key = str(offset + len(page) - 1) if page else None
         if self.stall_cursor and start_key is not None and page:
             last_key = start_key
+        missing = self.values_missing_from_page
+        if missing is not None and page_number >= missing:
+            page = []
         return QueryMapResult(
             records=[[key, value] for key, value in page],
             page_size=page_size,
@@ -765,27 +770,39 @@ def test_gated_query_map_later_page_failure_surfaces_the_gate_signal(
 
 
 @pytest.mark.parametrize(
-    ("page_size", "stall", "error"),
+    ("page_size", "stall", "missing_from", "error"),
     [
-        pytest.param(1, False, "Module.Map has more than 2 pages", id="page-backstop"),
-        pytest.param(2, True, "Module.Map cursor did not advance", id="stalled-cursor"),
+        pytest.param(
+            1, False, None, "Module.Map has more than 2 pages", id="page-backstop"
+        ),
+        pytest.param(
+            2, True, None, "Module.Map cursor did not advance", id="stalled-cursor"
+        ),
+        pytest.param(
+            2, False, 1, "Module.Map page has keys but no values", id="missing-values"
+        ),
     ],
 )
 def test_gated_query_map_refuses_a_map_it_cannot_read_to_its_end(
-    monkeypatch: pytest.MonkeyPatch, page_size: int, stall: bool, error: str
+    monkeypatch: pytest.MonkeyPatch,
+    page_size: int,
+    stall: bool,
+    missing_from: int | None,
+    error: str,
 ) -> None:
     monkeypatch.setattr(rate_gate, "_QUERY_MAP_PAGE_SIZE", page_size)
     monkeypatch.setattr(rate_gate, "_MAX_QUERY_MAP_PAGES", 2)
     delegate = _Delegate()
     delegate.substrate.entries = [(f"key-{n}", n) for n in range(5)]
     delegate.substrate.stall_cursor = stall
+    delegate.substrate.values_missing_from_page = missing_from
     subtensor = GatedSubtensor(delegate, _virtual_gate())
     seen: list[tuple[object, object]] = []
 
     with pytest.raises(UnprovableStorageMap, match=error):
         seen.extend(subtensor.query_map("Module", "Map", [7], 90))
 
-    # A stalled page's records are never returned.
+    # The refused page's records are never returned.
     assert seen == delegate.substrate.entries[:2]
     assert len(delegate.substrate.reads) == 2
     assert delegate.substrate.gated()

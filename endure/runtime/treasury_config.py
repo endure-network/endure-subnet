@@ -460,24 +460,27 @@ def _commit_queued(chain: TreasuryChain, index: int, hotkey: str, block: int) ->
     for count, (_, queue) in enumerate(epochs, start=1):
         if count > _MAX_COMMIT_EPOCHS:
             raise TreasurySnapshotError("timelocked commit history exceeds its bound")
-        if _queued_by(queue, hotkey):
+        if _queued_by(queue, hotkey, block):
             return True
     return False
 
 
-def _queued_by(queue: object, hotkey: str) -> bool:
+def _queued_by(queue: object, hotkey: str, block: int) -> bool:
     if not isinstance(queue, (list, tuple)):
         raise TreasurySnapshotError("malformed timelocked commit queue")
     for entry in queue:
         # Subtensor's CR4 entry is (signer, commit block, commitment, reveal
         # round), decoded as (SS58, int, str, int). Any other shape (raw or hex
         # accounts, reordered, truncated or retyped fields) cannot show whose
-        # commit it is.
+        # commit it is, and a commit block outside 0..block or a negative
+        # reveal round is not finalized history.
         match entry:
             case [signer, commit_block, str(), reveal_round] if (
                 is_account(signer)
                 and type(commit_block) is int
+                and 0 <= commit_block <= block
                 and type(reveal_round) is int
+                and reveal_round >= 0
             ):
                 if signer == hotkey:
                     return True
