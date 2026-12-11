@@ -40,3 +40,9 @@ rule = "ipv6"
 path = "tests/quality_gates/test_public_release_scan_rules.py"
 value = "fe80::198.51.100.7"
 reason = "Scanner fixture prevents dotted tails from prefix suppression."
+
+[[entries]]
+rule = "ipv6"
+path = "tests/runtime/test_treasury_gated_reads.py"
+value = "::429"
+reason = "SCALE type id 429 in a decode-error fixture, not an address."

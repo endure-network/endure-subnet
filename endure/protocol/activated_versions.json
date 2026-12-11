@@ -291,9 +291,9 @@
     }
   ],
   "current_lease": {
-    "authority_sha256": "1fc13fe26dbf44645f72a2e3a826bf7370b84b084fbe7924ab214ef24dede70b",
-    "digest": "e1fec3f6689b0bbf4732b2420ea3b01c02e30dcf7f8fc1a5c9b7774eda25b6c3",
-    "holder": "feat/sn30-mainnet-owner-routing",
+    "authority_sha256": "2d843e3816a9072fd2f1d0199aaaf9f5a1703599788dd1f62e6c666a0f5074ad",
+    "digest": "801aba2a071dd0b54ea65bfce88f0a2f12541e78dca513ca8fedecdb28289ea8",
+    "holder": "fix/sn30-treasury-flagship-review",
     "key": 2046
   },
   "previous_activation_id": "activation-0048",

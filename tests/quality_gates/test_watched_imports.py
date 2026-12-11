@@ -19,6 +19,7 @@ from pathlib import Path
 from endure.base.validator import BaseValidatorNeuron
 from endure.live.alpha_market_data import LiveAlphaPriceProvider
 from endure.protocol.admission import miner_admission
+from endure.protocol.chain_evidence import UnprovableStorageMap
 from endure.protocol.consensus_policy import (
     chain_needs_genesis,
     chain_owner_vote_network,
@@ -85,6 +86,7 @@ _POLICY: tuple[Callable[..., object] | type, ...] = (
     plan_emission,
     recheck_owner_vote,
     read_treasury_record,
+    UnprovableStorageMap,
     allocate_treasury_vote,
     recheck_treasury_vote,
     treasury_deployment_enabled,

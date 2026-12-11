@@ -6,12 +6,14 @@ import argparse
 import json
 import re
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing
 
 import bittensor as bt
 from async_substrate_interface.errors import SubstrateRequestException
 
+from endure.base.rate_gate import read_complete_map
+from endure.protocol.chain_evidence import SCALE_DECODE_ERRORS, UnprovableStorageMap
 from endure.protocol.consensus_policy import (
     LOCAL_CHAIN_HOSTS,
     MAINNET_GENESIS_HASH,
@@ -30,6 +32,7 @@ from endure.runtime.treasury_config import (
     TreasuryReadError,
     TreasuryRecord,
     TreasuryShares,
+    is_account,
     owner_controls_hotkey,
     read_treasury_record,
     recipient_voted,
@@ -129,6 +132,25 @@ def _read_details(
     return details
 
 
+class _CompleteMaps:
+    """The chain for treasury reads, with each storage map read to its end.
+
+    The SDK's own iterator would pass over a page of keys without values;
+    validators refuse such a map, so the tool reads maps the same way.
+    """
+
+    def __init__(self, chain: bt.Subtensor) -> None:
+        self.get_block_hash = chain.get_block_hash
+        self.get_metagraph_info = chain.get_metagraph_info
+        self.query_module = chain.query_module
+        self._chain = chain
+
+    def query_map(
+        self, module: str, name: str, params: list[int | str], block: int
+    ) -> Iterator[tuple[object, object]]:
+        return read_complete_map(self._chain, module, name, params, block)
+
+
 def _at_finalized_head(
     chain: bt.Subtensor, args: argparse.Namespace, config: TreasuryConfig | None
 ) -> None:
@@ -142,7 +164,15 @@ def _at_finalized_head(
         head = chain.get_block_hash(block)
     genesis = normalize_genesis_hash(chain.get_block_hash(0))
     _require_prepare_authority(chain.chain_endpoint, args, genesis)
-    record = read_treasury_record(chain, args.netuid, (block, head))
+    # Only ``read`` reports the active recipient's history. Preflight and
+    # revoke need just the channel and its owner; update checks the proposed
+    # recipient itself, so a history outage cannot hold up a revocation.
+    record = read_treasury_record(
+        _CompleteMaps(chain),
+        args.netuid,
+        (block, head),
+        include_recipient_voted=args.action == "read",
+    )
     snapshot = record.snapshot
     owner_hotkey, owner_coldkey = snapshot.owner_hotkey, snapshot.owner_coldkey
     if not owner_hotkey or not owner_coldkey:
@@ -246,14 +276,23 @@ def _update_preflight(
     )
     if facts is None or facts.block != block:
         raise TreasuryReadError("missing finalized validator facts")
+    snapshot = record.snapshot
     hotkeys = facts.hotkeys
     vectors = (facts.coldkeys, facts.validator_permit, facts.active, facts.total_stake)
     kappa = facts.kappa
     if (
         not hotkeys
-        or list(hotkeys) != list(record.snapshot.hotkeys)
+        or (facts.owner_hotkey, facts.owner_coldkey)
+        != (snapshot.owner_hotkey, snapshot.owner_coldkey)
+        or list(hotkeys) != list(snapshot.hotkeys)
         or any(vector is None or len(vector) != len(hotkeys) for vector in vectors)
-        or not isinstance(kappa, int)
+        or list(facts.coldkeys) != list(snapshot.coldkeys)
+        # Custody exclusivity and the Kappa stake sum need every UID's keys,
+        # permit and activity, not just the ones that decoded.
+        or not all(map(is_account, facts.coldkeys))
+        or any(type(flag) is not bool for flag in facts.validator_permit)
+        or any(type(flag) is not bool for flag in facts.active)
+        or type(kappa) is not int
         or not 0 < kappa <= _U16_MAX
     ):
         raise TreasuryReadError("incomplete finalized validator stake evidence")
@@ -268,7 +307,10 @@ def _update_preflight(
         if facts.validator_permit[uid] is True and facts.active[uid] is True
     }
     declared = tuple(dict.fromkeys(args.upgraded_validator))
-    upgraded = sum(voters.get(hotkey, 0) for hotkey in declared)
+    # A validator never routes to itself, so a declared recipient votes the
+    # legacy split: its stake stays in the total but adds no support.
+    recipient = None if destination is None else destination.hotkey
+    upgraded = sum(voters.get(hotkey, 0) for hotkey in declared if hotkey != recipient)
     total = sum(voters.values())
     report["upgrade"] = dict(
         evidence="declared versions, finalized stake",
@@ -311,7 +353,7 @@ def _recipient_preflight(
         raise TreasuryConfigError(
             "the custody coldkey must own only the treasury hotkey on this subnet"
         )
-    if recipient_voted(chain, netuid, uid, destination.hotkey, block):
+    if recipient_voted(_CompleteMaps(chain), netuid, uid, destination.hotkey, block):
         raise TreasuryConfigError(
             "the treasury hotkey has set or committed weights, or the chain "
             "can't show it hasn't; validators never pay such a recipient"
@@ -324,13 +366,14 @@ def _recipient_preflight(
             "the custody coldkey must auto-stake to the owner validator "
             f"{owner_hotkey} on this subnet (set_coldkey_auto_stake_hotkey)"
         )
-    if _storage(chain, "CollateralLockShare", [netuid], block) != 0:
+    lock_share = _storage(chain, "CollateralLockShare", [netuid], block)
+    if type(lock_share) is not int or lock_share != 0:
         raise TreasuryConfigError(
             "collateral lock share must be 0: locked collateral stays on the "
             "treasury hotkey instead of reaching the owner validator"
         )
-    collateral = chain.query_map(
-        "SubtensorModule", "MinerCollateral", [netuid, destination.hotkey], block
+    collateral = read_complete_map(
+        chain, "SubtensorModule", "MinerCollateral", [netuid, destination.hotkey], block
     )
     if any(True for _ in collateral):
         raise TreasuryConfigError("the treasury hotkey has a miner collateral row")
@@ -408,7 +451,14 @@ def main(
             raise TreasuryConfigError("netuid must be a non-root subnet below 4096")
         with closing(connect(network=args.network)) as chain:
             _at_finalized_head(chain, args, config)
-    except (TreasuryReadError, SubstrateRequestException, OSError, ValueError) as error:
+    except (
+        TreasuryReadError,
+        SubstrateRequestException,
+        OSError,
+        ValueError,
+        UnprovableStorageMap,
+        *SCALE_DECODE_ERRORS,
+    ) as error:
         print(f"treasury: {safe_error(error)}", file=sys.stderr)
         return 1
     return 0

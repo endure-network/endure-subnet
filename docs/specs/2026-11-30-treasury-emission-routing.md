@@ -33,9 +33,13 @@ hotkey must also have no `WeightCommits` or `TimelockedWeightCommits` entry.
 Registration sets `LastUpdate` to the registration block. Every later set or
 commit (direct, delegated, CR2 or CR4) writes the row or moves `LastUpdate`. A
 commit stays queued until it is revealed or expires. If any fact shows a vote,
-or the chain can't show all four (an unsupported runtime or malformed
-evidence), the vote uses the legacy split with status `recipient_ineligible`. Only finalized state counts, so a recipient's vote takes
-effect at the first planned vote after it finalizes.
+or the chain can't show all four, the vote uses the legacy split with status
+`recipient_ineligible`. Unsupported, undecodable, malformed or oversized
+history (more than 100 queued commit epochs, or a commit map that can't be
+read to its end) and heights after the finalized block count as a vote; a
+failed or throttled history read blocks the vote with
+`treasury_config_unavailable` instead. Only finalized state counts, so a
+recipient's vote takes effect at the first planned vote after it finalizes.
 
 ## Configuration and precedence
 
@@ -113,8 +117,12 @@ All checks use one finalized head:
   the level that more than Kappa of that stake supports, so an under-upgraded
   split pays the treasury nothing and costs the upgraded validators trust. The
   tool reads stake, permits, activity, and Kappa from the chain. Each declared
-  validator's protocol key is the operator's claim; establish it separately,
-  for example from the version key of its latest weights extrinsic.
+  validator's upgrade is the operator's claim. Version key `2046` alone does not
+  establish it: the earlier testnet-only build submits the same key. Count a
+  validator only when its latest weights extrinsic carries key `2046` and it
+  runs the approved routing release, shown by its `/health` `content_revision`
+  matching `python -m scripts.content_revision` on the approved checkout or by
+  its operator confirming the approved image digest.
 
 ```bash
 python -m scripts.treasury_preview preview --earned-bps 200 --treasury-bps 8000

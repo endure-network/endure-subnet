@@ -1,14 +1,30 @@
-from collections.abc import Callable
+import struct
+from collections.abc import Callable, Sequence
 from types import SimpleNamespace
 
 import bittensor as bt
 import pytest
-from async_substrate_interface.errors import StorageFunctionNotFound
+from async_substrate_interface.errors import (
+    StorageFunctionNotFound,
+    SubstrateRequestException,
+)
 from bittensor_wallet import Keypair
+from scalecodec.exceptions import (
+    InvalidScaleTypeValueException,
+    RemainingScaleBytesNotEmptyException,
+)
+from scalecodec.utils.ss58 import ss58_decode
 
 from endure.assessment.schemas.subnet_alpha_risk import RISK_SCHEMA_ID
 from endure.protocol.consensus_policy import MAINNET_GENESIS_HASH
+from endure.runtime import treasury_config
 from endure.runtime.treasury_config import TREASURY_CHANNEL
+from endure.runtime.treasury_emission import (
+    TreasuryAllocationReport,
+    TreasuryEmissionPlan,
+    recheck_treasury_vote,
+)
+from endure.scoring.emission_policy import OwnerState
 from endure.storage.repository import Storage
 from tests.neurons.test_owner_vote_emission import (
     EARNED,
@@ -40,12 +56,15 @@ class TreasuryReplayChain(ReplayChain):
         self.before_finality: Callable[[], None] | None = None
         # Finalized weight history of the treasury UID, one entry per
         # mechanism: registered at block 900 and never voted.
+        self.treasury = 5
         self.registered_at = 900
         self.histories = [never_voted(self.registered_at)]
-        self.missing_storage: str | None = None
+        # A finalized history read that raises, by storage name.
+        self.history_error: tuple[str, Exception] | None = None
 
     def update_text(self, earned: int, treasury: int) -> str:
-        keys = f"{self.hotkeys[5]}:{self.coldkeys[5]}" if treasury else "-:-"
+        uid = self.treasury
+        keys = f"{self.hotkeys[uid]}:{self.coldkeys[uid]}" if treasury else "-:-"
         return f"endure.treasury.v1:{self.owner_hotkey}:{self.owner_coldkey}:{earned}:{treasury}:{keys}"
 
     def finalize(self, text: str | None) -> None:
@@ -121,9 +140,12 @@ class TreasuryReplayChain(ReplayChain):
         self.reads.append((name, block))
         assert (module, name) == ("SubtensorModule", "TimelockedWeightCommits")
         assert block == self.finalized
-        if name == self.missing_storage:
-            raise StorageFunctionNotFound(f"runtime has no {name}")
+        self._raise_history_error(name)
         return [(7, self._mechanism(params)[name])]
+
+    def _raise_history_error(self, name: str) -> None:
+        if self.history_error is not None and self.history_error[0] == name:
+            raise self.history_error[1]
 
     def _mechanism(self, params: list[int | str]) -> dict[str, object]:
         index = params[0]
@@ -131,9 +153,8 @@ class TreasuryReplayChain(ReplayChain):
         return self.histories[index // 4096]
 
     def _history(self, name: str, params: list[int | str]) -> object:
-        if name == self.missing_storage:
-            raise StorageFunctionNotFound(f"runtime has no {name}")
-        treasury = 5
+        self._raise_history_error(name)
+        treasury = self.treasury
         match name, params:
             case "MechanismCountCurrent", [self.netuid]:
                 return len(self.histories)
@@ -141,8 +162,11 @@ class TreasuryReplayChain(ReplayChain):
                 assert uid == treasury
                 return self.registered_at
             case "LastUpdate", [_]:
+                mechanism = self._mechanism(params)
+                if "LastUpdateVector" in mechanism:
+                    return mechanism["LastUpdateVector"]
                 vector = [0] * len(self.hotkeys)
-                vector[treasury] = self._mechanism(params)["LastUpdate"]
+                vector[treasury] = mechanism["LastUpdate"]
                 return vector
             case "Weights", [_, uid]:
                 assert uid == treasury
@@ -370,18 +394,264 @@ def test_any_recipient_vote_or_commit_returns_to_the_legacy_vote(
     assert validator._emission_allocation["config_status"] == "recipient_ineligible"
 
 
-def test_another_validators_commit_does_not_make_the_recipient_a_voter(
-    storage: Storage, mock_validator_config: bt.Config, enabled: None
+@pytest.mark.parametrize(
+    ("signer", "routed"),
+    [
+        pytest.param("another_validator", True, id="unrelated-canonical-signer"),
+        pytest.param("recipient", False, id="recipient-signer"),
+        pytest.param("none", False, id="none"),
+        pytest.param("account_bytes", False, id="raw-32-byte-account"),
+        pytest.param("account_hex", False, id="0x-hex-account"),
+        pytest.param("truncated", False, id="truncated-address"),
+        pytest.param("reordered", False, id="reordered-entry"),
+        # An unrelated signer still needs the whole (SS58, int, str, int) entry.
+        pytest.param("signer_only", False, id="signer-only-entry"),
+        pytest.param("account_height", False, id="account-in-a-height-field"),
+        pytest.param("bool_height", False, id="bool-height"),
+        pytest.param("bytes_commitment", False, id="bytes-commitment"),
+        # Its commit block must lie in finalized history: 0..the policy block.
+        pytest.param("at_finalized_block", True, id="commit-at-the-finalized-block"),
+        pytest.param("after_finalized_block", False, id="commit-after-finalized-block"),
+        pytest.param("negative_height", False, id="negative-commit-block"),
+        pytest.param("negative_round", False, id="negative-reveal-round"),
+    ],
+)
+def test_cr4_commit_counts_only_a_canonical_signer(
+    storage: Storage,
+    mock_validator_config: bt.Config,
+    enabled: None,
+    signer: str,
+    routed: bool,
 ) -> None:
     chain = TreasuryReplayChain(storage)
+    chain.hotkeys[3] = Keypair.create_from_uri("//OtherValidatorHotkey").ss58_address
     record_resolved_scores(storage, chain)
     validator = _start(chain, mock_validator_config)
-    chain.histories[0]["TimelockedWeightCommits"] = [(chain.hotkeys[1], 950, "0x", 9)]
+    recipient = chain.hotkeys[5]
+    account = ss58_decode(recipient, 42)
+    entry = {
+        "another_validator": (chain.hotkeys[3], 950, "0x02", 9),
+        "recipient": (recipient, 950, "0x02", 9),
+        "none": (None, 950, "0x02", 9),
+        "account_bytes": (bytes.fromhex(account), 950, "0x02", 9),
+        "account_hex": (f"0x{account}", 950, "0x02", 9),
+        "truncated": (recipient[:-1], 950, "0x02", 9),
+        "reordered": (950, recipient, "0x02", 9),
+        "signer_only": (chain.hotkeys[3],),
+        "account_height": (chain.hotkeys[3], recipient, "0x02", 9),
+        "bool_height": (chain.hotkeys[3], True, "0x02", 9),
+        "bytes_commitment": (chain.hotkeys[3], 950, b"\x02", 9),
+        # ``finalize`` below records the current block as the policy block.
+        "at_finalized_block": (chain.hotkeys[3], chain.block, "0x02", 9),
+        "after_finalized_block": (chain.hotkeys[3], chain.block + 1, "0x02", 9),
+        "negative_height": (chain.hotkeys[3], -1, "0x02", 9),
+        "negative_round": (chain.hotkeys[3], 950, "0x02", -1),
+    }[signer]
+    chain.histories[0]["TimelockedWeightCommits"] = [entry]
     chain.finalize(chain.update_text(200, 8000))
 
     validator.set_weights()
 
-    assert chain.submissions == [ROUTED_8000]
+    if routed:
+        assert chain.submissions == [ROUTED_8000]
+        assert validator._emission_allocation["config_status"] == "active"
+    else:
+        assert chain.submissions == [EARNED]
+        assert validator._emission_allocation["config_status"] == "recipient_ineligible"
+
+
+@pytest.mark.parametrize(
+    ("registered", "history", "routed"),
+    [
+        pytest.param(0, {"LastUpdateVector": []}, False, id="no-last-update-slot"),
+        pytest.param(0, {"LastUpdate": 0}, True, id="genesis-registration-slot"),
+        pytest.param(900, {"LastUpdateVector": [900] * 5}, False, id="short-vector"),
+        pytest.param(None, {}, False, id="registered-after-finalized-block"),
+    ],
+)
+def test_recipient_history_must_exist_by_the_finalized_block(
+    storage: Storage,
+    mock_validator_config: bt.Config,
+    enabled: None,
+    registered: int | None,
+    history: dict[str, object],
+    routed: bool,
+) -> None:
+    chain = TreasuryReplayChain(storage)
+    record_resolved_scores(storage, chain)
+    validator = _start(chain, mock_validator_config)
+    # ``None``: registered (and so last updated) one block after the head.
+    chain.registered_at = chain.block + 1 if registered is None else registered
+    chain.histories[0].update(
+        {"LastUpdate": chain.registered_at, **history}
+        if registered is None
+        else history
+    )
+    chain.finalize(chain.update_text(200, 8000))
+
+    validator.set_weights()
+
+    if routed:
+        assert chain.submissions == [ROUTED_8000]
+    else:
+        assert chain.submissions == [EARNED]
+        assert validator._emission_allocation["config_status"] == "recipient_ineligible"
+
+
+@pytest.mark.parametrize(
+    ("storage_name", "error"),
+    [
+        pytest.param(
+            "BlockAtRegistration",
+            RemainingScaleBytesNotEmptyException("Decoding <U64> - Current offset: 8"),
+            id="registration-trailing-bytes",
+        ),
+        pytest.param(
+            "LastUpdate",
+            struct.error("unpack_from requires a buffer of at least 8 bytes"),
+            id="last-update-truncated",
+        ),
+        pytest.param(
+            "Weights",
+            InvalidScaleTypeValueException("Invalid byte for Compact"),
+            id="weights-invalid-compact",
+        ),
+        pytest.param(
+            "WeightCommits", IndexError("decode index out of range"), id="cr2-index"
+        ),
+        pytest.param(
+            "TimelockedWeightCommits",
+            RemainingScaleBytesNotEmptyException("Decoding <GenericAccountId>"),
+            id="cr4-truncated",
+        ),
+        pytest.param(
+            "MechanismCountCurrent",
+            SubstrateRequestException('Pallet "SubtensorModule" not found'),
+            id="query-without-pallet",
+        ),
+        pytest.param(
+            "TimelockedWeightCommits",
+            ValueError('Pallet "SubtensorModule" not found'),
+            id="map-without-pallet",
+        ),
+        pytest.param(
+            "TimelockedWeightCommits",
+            ValueError("Given storage function is not a map"),
+            id="map-not-a-map",
+        ),
+        pytest.param(
+            "TimelockedWeightCommits",
+            ValueError("Storage function map can accept max 1 parameters, 2 given"),
+            id="map-arity",
+        ),
+        pytest.param(
+            "TimelockedWeightCommits",
+            ValueError("Unsupported hash type"),
+            id="map-hasher",
+        ),
+    ],
+)
+def test_undecodable_or_unsupported_history_returns_to_the_legacy_vote(
+    storage: Storage,
+    mock_validator_config: bt.Config,
+    enabled: None,
+    storage_name: str,
+    error: Exception,
+) -> None:
+    chain = TreasuryReplayChain(storage)
+    record_resolved_scores(storage, chain)
+    validator = _start(chain, mock_validator_config)
+    chain.history_error = (storage_name, error)
+    chain.finalize(chain.update_text(200, 8000))
+
+    validator.set_weights()
+
+    assert chain.submissions == [EARNED]
+    assert validator._emission_allocation["config_status"] == "recipient_ineligible"
+
+
+@pytest.mark.parametrize(
+    ("storage_name", "error"),
+    [
+        pytest.param(
+            "TimelockedWeightCommits",
+            OSError("connection reset by peer"),
+            id="map-connection",
+        ),
+        pytest.param(
+            "LastUpdate", SubstrateRequestException("Request timed out"), id="query-rpc"
+        ),
+    ],
+)
+def test_history_transport_failure_blocks_instead_of_falling_back(
+    storage: Storage,
+    mock_validator_config: bt.Config,
+    enabled: None,
+    storage_name: str,
+    error: Exception,
+) -> None:
+    chain = TreasuryReplayChain(storage)
+    record_resolved_scores(storage, chain)
+    validator = _start(chain, mock_validator_config)
+    chain.history_error = (storage_name, error)
+    chain.finalize(chain.update_text(200, 8000))
+
+    validator.set_weights()
+
+    assert not chain.submissions
+    assert validator._emission_blocked_reason == "treasury_config_unavailable"
+
+
+def test_never_voted_emitting_validator_is_not_its_own_treasury(
+    storage: Storage, mock_validator_config: bt.Config, enabled: None
+) -> None:
+    chain = TreasuryReplayChain(storage)
+    # The validator's own UID 0 is the named recipient and has never voted.
+    chain.treasury = 0
+    chain.hotkeys[0], chain.hotkeys[5] = chain.hotkeys[5], "hotkey-5"
+    chain.coldkeys[0], chain.coldkeys[5] = chain.coldkeys[5], "coldkey-5"
+    record_resolved_scores(storage, chain)
+    validator = _start(chain, mock_validator_config)
+    chain.finalize(chain.update_text(200, 8000))
+
+    validator.set_weights()
+
+    assert validator.uid == 0
+    assert chain.submissions == [EARNED]
+    assert validator._emission_allocation["config_status"] == "recipient_ineligible"
+
+
+def test_submission_recheck_refuses_a_route_to_the_emitting_validator(
+    storage: Storage,
+    mock_validator_config: bt.Config,
+    enabled: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chain = TreasuryReplayChain(storage)
+    record_resolved_scores(storage, chain)
+    validator = _start(chain, mock_validator_config)
+    chain.finalize(chain.update_text(200, 8000))
+    routes: list[int] = []
+
+    def recheck_as_recipient(
+        plan: TreasuryEmissionPlan,
+        state: OwnerState | None,
+        encoded: Sequence[tuple[int, int]],
+        *,
+        validator_uid: int,
+    ) -> TreasuryAllocationReport:
+        # The emitting validator's UID at submission is the planned route's.
+        assert plan.route is not None and validator_uid == 0
+        routes.append(plan.route.uid)
+        return recheck_treasury_vote(plan, state, encoded, validator_uid=plan.route.uid)
+
+    monkeypatch.setattr("neurons.validator.recheck_treasury_vote", recheck_as_recipient)
+
+    validator.set_weights()
+
+    assert routes == [5]
+    assert not chain.submissions
+    assert validator._emission_blocked_reason == "owner_vote_vector_invalid"
 
 
 @pytest.mark.parametrize(
@@ -394,10 +664,15 @@ def test_another_validators_commit_does_not_make_the_recipient_a_voter(
         "malformed_cr4_queue",
         "malformed_cr4_entry",
         "unsupported_mechanism_count",
+        "oversized_cr4_history",
     ],
 )
 def test_unproven_history_on_any_mechanism_returns_to_the_legacy_vote(
-    storage: Storage, mock_validator_config: bt.Config, enabled: None, problem: str
+    storage: Storage,
+    mock_validator_config: bt.Config,
+    enabled: None,
+    monkeypatch: pytest.MonkeyPatch,
+    problem: str,
 ) -> None:
     chain = TreasuryReplayChain(storage)
     record_resolved_scores(storage, chain)
@@ -406,7 +681,10 @@ def test_unproven_history_on_any_mechanism_returns_to_the_legacy_vote(
     if problem == "second_mechanism_vote":
         chain.histories.append({**never_voted(chain.registered_at), "LastUpdate": 950})
     elif problem == "unsupported_runtime":
-        chain.missing_storage = "TimelockedWeightCommits"
+        chain.history_error = (
+            "TimelockedWeightCommits",
+            StorageFunctionNotFound("runtime has no TimelockedWeightCommits"),
+        )
     elif problem == "malformed_last_update":
         history["LastUpdate"] = "900"
     elif problem == "malformed_cr2":
@@ -415,6 +693,9 @@ def test_unproven_history_on_any_mechanism_returns_to_the_legacy_vote(
         history["TimelockedWeightCommits"] = 7
     elif problem == "malformed_cr4_entry":
         history["TimelockedWeightCommits"] = [()]
+    elif problem == "oversized_cr4_history":
+        # The replayed map holds one epoch: a zero bound makes it too long.
+        monkeypatch.setattr(treasury_config, "_MAX_COMMIT_EPOCHS", 0)
     else:
         chain.histories.extend(never_voted(chain.registered_at) for _ in range(16))
     chain.finalize(chain.update_text(200, 8000))

@@ -158,10 +158,12 @@ commit/reveal. Record outside validators only if observed, with effective
 active stake where available. Do not start a second miner fleet or infer
 compatibility or payout behavior from unobserved validators.
 
-Retain finalized incentives, withholding, each `AutoStakeAdded` event, and
-custody's stake on the owner validator at each window's endpoints. Dividends on
-that stake add to it, so the checker requires growth of at least the auto-staked
-pay. Use `treasury_preview read --at-block <finalized-height> --position-hotkey
+Retain finalized incentives, withholding, and custody's stake on the owner
+validator at each window's endpoints. For every window, record the treasury's
+`AutoStakeAdded` events at its epoch block, an empty list for the baseline and
+post-drain windows. Dividends on that stake add to it, so the checker requires
+growth of at least the auto-staked pay, and no loss in an unpaid window. Use
+`treasury_preview read --at-block <finalized-height> --position-hotkey
 <owner-hotkey> --position-coldkey <custody-coldkey>` with the same network and
 netuid for balances in integer Alpha rao. At each window's policy block, record
 the treasury UID's permit, own stake, `BlockAtRegistration`, per-mechanism

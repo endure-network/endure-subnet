@@ -5,23 +5,31 @@ from __future__ import annotations
 import re
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as _FuturesTimeout
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import StrEnum
+from itertools import islice
 from typing import Protocol, TypedDict, runtime_checkable
 
 import bittensor as bt
 
 from endure.base.cr4_schedule import Cr4EpochSchedule, cr4_reveal_deadline_block
+from endure.protocol.chain_evidence import SCALE_DECODE_ERRORS, UnprovableStorageMap
 
 _MIN_ADAPTIVE_RATE = 1.0 / 60.0
 _MAX_RETRY_AFTER_SECONDS = 60.0
 _CR4_REVEAL_EVENT_ATTRIBUTE_COUNT = 2
 _MAX_COMMITMENT_EPOCHS = 100
+# Storage maps are read one gated page at a time. Callers bound their own
+# reads (commitment evidence stops after _MAX_COMMITMENT_EPOCHS + 1 entries);
+# the page ceiling is a backstop for a caller that does not, or for a node
+# that serves short pages.
+_QUERY_MAP_PAGE_SIZE = 100
+_MAX_QUERY_MAP_PAGES = 16
 # Generous per-operation ceiling: a legitimate gated operation fans out to at
 # most tens of paced websocket frames (~2/s), so anything beyond this is a
 # stalled transport, not slow work. Observed in soak 2026-08-30: one hung
@@ -32,22 +40,25 @@ _DEFAULT_OPERATION_TIMEOUT_SECONDS = 90.0
 _MAX_ABANDONED_GENERATIONS = 3
 
 
-@runtime_checkable
-class _FinalizedSubstrate(Protocol):
-    def get_chain_finalised_head(self) -> str: ...
-
-    def get_block_number(self, block_hash: str) -> int: ...
-
+class _PagedSubstrate(Protocol):
     def query_map(
         self,
         *,
         module: str,
         storage_function: str,
-        params: list[int],
+        params: list[int | str],
         block_hash: str,
         page_size: int,
         max_results: int,
-    ) -> _TimelockedCommitQuery: ...
+        start_key: str | None,
+    ) -> _QueryMapPage: ...
+
+
+@runtime_checkable
+class _FinalizedSubstrate(_PagedSubstrate, Protocol):
+    def get_chain_finalised_head(self) -> str: ...
+
+    def get_block_number(self, block_hash: str) -> int: ...
 
     def get_events(self, block_hash: str) -> list[_EventRecord]: ...
 
@@ -62,10 +73,31 @@ class _EventRecord(_EventPayload, total=False):
     event: _EventPayload
 
 
-class _TimelockedCommitQuery(Protocol):
-    def __iter__(
-        self,
-    ) -> Iterator[tuple[str, list[tuple[str, int, str, int]]]]: ...
+class _QueryMapPage(Protocol):
+    """One decoded page of an SDK ``query_map`` result.
+
+    Iterating the SDK result fetches later pages on the caller's thread,
+    outside the gate, so the gate reads only these two fields.
+    """
+
+    @property
+    def records(self) -> Sequence[Sequence[object]]: ...
+
+    @property
+    def last_key(self) -> str | None: ...
+
+
+class _StorageMapSubtensor(Protocol):
+    """What a paged storage map read needs from an SDK subtensor."""
+
+    @property
+    def substrate(self) -> _PagedSubstrate: ...
+
+    def get_block_hash(self, block: int | None = None) -> str: ...
+
+
+# The pinned block hash, one page's records and the page's cursor.
+_MapPage = tuple[str, tuple[tuple[object, object], ...], str | None]
 
 
 class _NeuronIdentity(Protocol):
@@ -456,6 +488,9 @@ class AdaptiveRpcGate:
 
 
 def _is_rate_limited(error: Exception) -> bool:
+    # Decode errors cite SCALE type ids, such as 429, and are never a throttle.
+    if isinstance(error, SCALE_DECODE_ERRORS):
+        return False
     message = " ".join(str(argument) for argument in error.args)
     if "-32029" in message:
         return True
@@ -470,6 +505,71 @@ def _retry_after_seconds(error: Exception) -> float | None:
     if match is None:
         return None
     return min(float(match.group(1)), _MAX_RETRY_AFTER_SECONDS)
+
+
+def read_complete_map(
+    chain: _StorageMapSubtensor,
+    module: str,
+    name: str,
+    params: list[int | str],
+    block: int,
+) -> Iterator[tuple[object, object]]:
+    """Read a storage map at one block, ungated, as GatedSubtensor does.
+
+    The SDK's own iterator ends at the first empty page, even one with a
+    cursor. Tools that must refuse what validators refuse read maps here.
+    """
+    return _complete_map(
+        _map_page_reader(chain, module, name, params, block), f"{module}.{name}"
+    )
+
+
+def _map_page_reader(
+    chain: _StorageMapSubtensor,
+    module: str,
+    name: str,
+    params: list[int | str],
+    block: int | None,
+) -> Callable[[str | None, str | None], _MapPage]:
+    def read_page(block_hash: str | None, start_key: str | None) -> _MapPage:
+        # Every page reads the block hash the first one pinned.
+        pinned = chain.get_block_hash(block) if block_hash is None else block_hash
+        page = chain.substrate.query_map(
+            module=module,
+            storage_function=name,
+            params=params,
+            block_hash=pinned,
+            page_size=_QUERY_MAP_PAGE_SIZE,
+            max_results=_QUERY_MAP_PAGE_SIZE,
+            start_key=start_key,
+        )
+        records = tuple((key, value) for key, value in page.records)
+        return pinned, records, page.last_key
+
+    return read_page
+
+
+def _complete_map(
+    read_page: Callable[[str | None, str | None], _MapPage], label: str
+) -> Iterator[tuple[object, object]]:
+    """Yield a map's records page by page, or raise UnprovableStorageMap."""
+    block_hash: str | None = None
+    start_key: str | None = None
+    for _page in range(_MAX_QUERY_MAP_PAGES):
+        block_hash, records, last_key = read_page(block_hash, start_key)
+        # The SDK sets a page's cursor to its last listed key, so only a page
+        # without a cursor ends the map; a short page may not be the last. A
+        # cursor with no records means the node listed keys but sent no
+        # values: moving past it would skip them.
+        if last_key is not None and not records:
+            raise UnprovableStorageMap(f"{label} page has keys but no values")
+        if last_key is not None and last_key == start_key:
+            raise UnprovableStorageMap(f"{label} cursor did not advance")
+        yield from records
+        if last_key is None:
+            return
+        start_key = last_key
+    raise UnprovableStorageMap(f"{label} has more than {_MAX_QUERY_MAP_PAGES} pages")
 
 
 class GatedSubtensor(bt.Subtensor):
@@ -587,28 +687,62 @@ class GatedSubtensor(bt.Subtensor):
     def timelocked_weight_commits_at(
         self, *, netuid: int, block: int
     ) -> tuple[tuple[str, int, str, int], ...]:
-        delegate = self._weight_evidence_delegate()
-        records = tuple(
-            self._gate.call(
-                self._priority.get(),
-                lambda: delegate.substrate.query_map(
-                    module="SubtensorModule",
-                    storage_function="TimelockedWeightCommits",
-                    params=[netuid],
-                    block_hash=delegate.get_block_hash(block),
-                    page_size=_MAX_COMMITMENT_EPOCHS,
-                    max_results=_MAX_COMMITMENT_EPOCHS + 1,
-                ),
-                operation_name="timelocked_weight_commits_at",
-            )
+        entries = self._map_entries(
+            self._weight_evidence_delegate(),
+            "SubtensorModule",
+            "TimelockedWeightCommits",
+            [netuid],
+            block,
+            operation_name="timelocked_weight_commits_at",
         )
+        records = tuple(islice(entries, _MAX_COMMITMENT_EPOCHS + 1))
         if len(records) > _MAX_COMMITMENT_EPOCHS:
             raise WeightEvidenceLimitExceeded("commitment evidence limit reached")
-        return tuple(
-            (str(hotkey), int(commit_block), str(commitment), int(reveal_round))
-            for _epoch, commits in records
-            for hotkey, commit_block, commitment, reveal_round in commits
+        return _timelocked_commits(records)
+
+    def query_map(
+        self,
+        module: str,
+        name: str,
+        params: list[int | str] | None = None,
+        block: int | None = None,
+    ) -> Iterator[tuple[object, object]]:
+        """Read a storage map at one block, one gated operation per page.
+
+        Pages are fetched as the caller iterates, so a caller that stops
+        early (or bounds its read) spends no further RPCs. A cursor that stops
+        advancing, or a map past the page backstop, raises
+        UnprovableStorageMap.
+        """
+        return self._map_entries(
+            self._weight_evidence_delegate(),
+            module,
+            name,
+            params or [],
+            block,
+            operation_name="query_map",
         )
+
+    def _map_entries(
+        self,
+        delegate: _WeightEvidenceSubtensor,
+        module: str,
+        name: str,
+        params: list[int | str],
+        block: int | None,
+        *,
+        operation_name: str,
+    ) -> Iterator[tuple[object, object]]:
+        read_page = _map_page_reader(delegate, module, name, params, block)
+
+        def gated_page(block_hash: str | None, start_key: str | None) -> _MapPage:
+            return self._gate.call(
+                self._priority.get(),
+                lambda: read_page(block_hash, start_key),
+                operation_name=operation_name,
+            )
+
+        return _complete_map(gated_page, f"{module}.{name}")
 
     def timelocked_weight_reveals_between(
         self, *, netuid: int, validator_hotkey: str, start_block: int, end_block: int
@@ -706,6 +840,8 @@ class GatedSubtensor(bt.Subtensor):
             "weights_at",
             "hotkeys_at",
             "timelocked_weight_commits_at",
+            "query_map",
+            "_map_entries",
             "timelocked_weight_reveals_between",
             "cr4_reveal_deadline_at",
             "_weight_evidence_delegate",
@@ -729,6 +865,24 @@ class GatedSubtensor(bt.Subtensor):
             )
 
         return invoke
+
+
+def _timelocked_commits(
+    records: Iterable[tuple[object, object]],
+) -> tuple[tuple[str, int, str, int], ...]:
+    commits: list[tuple[str, int, str, int]] = []
+    for _epoch, queue in records:
+        if not isinstance(queue, (list, tuple)):
+            raise TypeError("TimelockedWeightCommits must hold a commit queue")
+        for entry in queue:
+            match entry:
+                case [hotkey, int(commit_block), commitment, int(reveal_round)]:
+                    commits.append(
+                        (str(hotkey), commit_block, str(commitment), reveal_round)
+                    )
+                case _:
+                    raise TypeError("malformed TimelockedWeightCommits entry")
+    return tuple(commits)
 
 
 # Conservative default for a provider credential SHARED by several processes

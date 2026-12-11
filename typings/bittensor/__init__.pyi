@@ -31,9 +31,25 @@ class _ScaleBytes:
 class _ComposedCall:
     data: _ScaleBytes
 
+class _QueryMapPage:
+    """One page of decoded (key, value) records; its cursor is the last key."""
+
+    records: list[tuple[object, object]]
+    last_key: str | None
+
 class _Substrate:
     def get_chain_finalised_head(self) -> str: ...
     def get_block_number(self, block_hash: str) -> int: ...
+    def query_map(
+        self,
+        module: str,
+        storage_function: str,
+        params: list[int | str] | None = ...,
+        block_hash: str | None = ...,
+        max_results: int | None = ...,
+        start_key: str | None = ...,
+        page_size: int = ...,
+    ) -> _QueryMapPage: ...
     def compose_call(
         self,
         *,

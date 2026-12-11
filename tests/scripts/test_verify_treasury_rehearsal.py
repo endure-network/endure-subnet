@@ -229,21 +229,26 @@ def _evidence(genesis: str, netuid: int) -> Record:
                 "registered_coldkey": _id(6),
                 "balance_alpha_rao": (balance + credit + other) * ALPHA,
             },
-            "auto_stake": {
+            "payout": {
                 "block": base + 4,
-                "event_index": 3,
-                "netuid": netuid,
-                "destination": hotkeys[0],
-                "hotkey": _id(4),
-                "owner": _id(5),
-                "incentive_alpha_rao": credit * ALPHA,
-            }
-            if active
-            else None,
+                "events": [
+                    {
+                        "block": base + 4,
+                        "event_index": 3,
+                        "netuid": netuid,
+                        "destination": hotkeys[0],
+                        "hotkey": _id(4),
+                        "owner": _id(5),
+                        "incentive_alpha_rao": credit * ALPHA,
+                    }
+                ]
+                if active
+                else [],
+            },
         }
         windows.append(window)
     return {
-        "schema_version": 3,
+        "schema_version": 4,
         "chain": chain,
         "blocks": [
             {
@@ -367,9 +372,9 @@ def test_cli_checks_candidate_only_and_requires_independent_release_pins(
         [1337, 65535, 0],
     ]
     assert [
-        None if w["auto_stake"] is None else w["auto_stake"]["incentive_alpha_rao"]
+        [e["incentive_alpha_rao"] for e in w["payout"]["events"]]
         for w in report["windows"]
-    ] == [None, 20 * ALPHA, 13 * ALPHA, 13 * ALPHA, None]
+    ] == [[], [20 * ALPHA], [13 * ALPHA], [13 * ALPHA], []]
     assert [w["stake_growth_alpha_rao"] for w in report["windows"]] == [
         0,
         20 * ALPHA,
@@ -481,11 +486,19 @@ def test_rejects_wrong_chain_even_with_consistent_pins(
         ("windows.2.before.position.hotkey", _id(4), "owner-validator stake"),
         ("windows.2.after.block", 19, "endpoint block"),
         ("windows.1.after.balance_alpha_rao", 19 * ALPHA, "grew less than"),
-        ("windows.2.auto_stake.block", 18, "pay to the owner validator"),
-        ("windows.2.auto_stake.destination", _id(9), "pay to the owner validator"),
-        ("windows.2.auto_stake.hotkey", _id(9), "pay to the owner validator"),
-        ("windows.2.auto_stake.owner", _id(6), "pay to the owner validator"),
-        ("windows.2.auto_stake.netuid", 3, "pay to the owner validator"),
+        ("windows.4.after.balance_alpha_rao", 49 * ALPHA, "grew less than"),
+        ("windows.0.payout.block", 4, "payout not observed"),
+        ("windows.2.payout.block", 18, "payout not observed"),
+        ("windows.4.payout.block", 41, "payout not observed"),
+        ("windows.2.payout.events.0.block", 18, "pay to the owner validator"),
+        (
+            "windows.2.payout.events.0.destination",
+            _id(9),
+            "pay to the owner validator",
+        ),
+        ("windows.2.payout.events.0.hotkey", _id(9), "pay to the owner validator"),
+        ("windows.2.payout.events.0.owner", _id(6), "pay to the owner validator"),
+        ("windows.2.payout.events.0.netuid", 3, "pay to the owner validator"),
         ("windows.2.recipient_state.block", 16, "not read at the policy block"),
         ("windows.2.recipient_state.uid", 3, "not read at the policy block"),
         ("windows.2.recipient_state.last_update_blocks", [16], "set or committed"),
@@ -589,15 +602,17 @@ def test_rejects_inconsistent_evidence(
         (4, "paid while not routed"),
     ],
 )
-def test_auto_stake_must_match_phase_even_when_balances_grow(
+def test_payout_must_match_phase_even_when_balances_grow(
     evidence: Record, expected: Expected, index: int, error: str
 ) -> None:
-    event: JsonValue = None
+    events: JsonValue = []
     if index in (0, 4):
         windows = evidence["windows"]
         assert isinstance(windows, list) and isinstance(windows[2], dict)
-        event = windows[2]["auto_stake"]
-    _replace(evidence, f"windows.{index}.auto_stake", event)
+        payout = windows[2]["payout"]
+        assert isinstance(payout, dict)
+        events = payout["events"]
+    _replace(evidence, f"windows.{index}.payout.events", events)
 
     with pytest.raises(EvidenceError, match=error):
         verify(_parse(evidence), expected)
@@ -613,12 +628,15 @@ def test_auto_stake_must_match_phase_even_when_balances_grow(
         ("windows.1.candidate_row.targets.0.weight", "65535"),
         ("windows.1.candidate_row.targets.0.uid", 65536),
         ("drain.pending_pre_revoke_reveals", 1),
-        ("windows.1.auto_stake.incentive_alpha_rao", "20"),
-        ("windows.1.auto_stake.incentive_alpha_rao", 0),
+        ("windows.1.payout.events.0.incentive_alpha_rao", "20"),
+        ("windows.1.payout.events.0.incentive_alpha_rao", 0),
+        ("windows.0.payout", None),
+        ("windows.0.payout.events", None),
         ("windows.3.recipient_state.validator_permit", 1),
         ("windows.3.recipient_state.last_update_blocks", []),
         ("outside_stake.alpha_rao", 0),
         ("schema_version", 2),
+        ("schema_version", 3),
     ],
 )
 def test_rejects_invalid_wire_values(
@@ -628,3 +646,55 @@ def test_rejects_invalid_wire_values(
 
     with pytest.raises(ValidationError):
         _parse(evidence)
+
+
+@pytest.mark.parametrize("index", [0, 4])
+def test_unpaid_window_must_record_its_payout_scan(
+    evidence: Record, index: int
+) -> None:
+    windows = evidence["windows"]
+    assert isinstance(windows, list) and isinstance(windows[index], dict)
+    del windows[index]["payout"]
+
+    with pytest.raises(ValidationError, match=rf"windows\.{index}\.payout"):
+        _parse(evidence)
+
+
+def test_payout_scan_records_at_most_one_treasury_event(evidence: Record) -> None:
+    windows = evidence["windows"]
+    assert isinstance(windows, list) and isinstance(windows[1], dict)
+    payout = windows[1]["payout"]
+    assert isinstance(payout, dict) and isinstance(payout["events"], list)
+    payout["events"] = [*payout["events"], *payout["events"]]
+
+    with pytest.raises(ValidationError, match="at most 1"):
+        _parse(evidence)
+
+
+@pytest.mark.parametrize("index", [0, 4])
+def test_unpaid_window_allows_dividends_but_no_stake_loss(
+    evidence: Record, expected: Expected, index: int
+) -> None:
+    _replace(evidence, f"windows.{index}.before.balance_alpha_rao", 5 * ALPHA)
+    _replace(evidence, f"windows.{index}.after.balance_alpha_rao", 8 * ALPHA)
+
+    report = verify(_parse(evidence), expected)
+
+    assert report.windows[index].payout.events == ()
+    assert report.windows[index].stake_growth_alpha_rao == 3 * ALPHA
+
+    # The auto-stake rounding allowance covers pay only, not a 1-rao loss.
+    _replace(evidence, f"windows.{index}.after.balance_alpha_rao", 5 * ALPHA - 1)
+    with pytest.raises(EvidenceError, match="grew less than"):
+        verify(_parse(evidence), expected)
+
+
+def test_rejects_a_recipient_registered_after_the_policy_block(
+    evidence: Record, expected: Expected
+) -> None:
+    # Registration writes LastUpdate, so both read one block past the policy.
+    _replace(evidence, "windows.2.recipient_state.block_at_registration", 16)
+    _replace(evidence, "windows.2.recipient_state.last_update_blocks", [16])
+
+    with pytest.raises(EvidenceError, match="registered after the policy block"):
+        verify(_parse(evidence), expected)

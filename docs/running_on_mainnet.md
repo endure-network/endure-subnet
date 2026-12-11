@@ -229,8 +229,12 @@ Keep the legacy burn commitment intact for older validators and fallback.
    python -m scripts.treasury_preview preflight --network finney --netuid 30
    ```
 
-2. **Before an activation or change,** confirm which validators submit key
-   `2046`. Prepare the call with `update --network finney --netuid 30`, passing
+2. **Before an activation or change,** confirm which validators run the
+   approved routing release: key `2046` on their latest weights and the
+   release's build identity, as the
+   [operator preview](specs/2026-11-30-treasury-emission-routing.md#operator-preview)
+   describes. Key `2046` alone also matches the earlier testnet-only build.
+   Prepare the call with `update --network finney --netuid 30`, passing
    each one as `--upgraded-validator`; the tool refuses unless they hold more
    than Kappa of active permitted stake, and unless custody auto-stakes to the
    owner validator (UID 48) with collateral off. Check the reported recipient
