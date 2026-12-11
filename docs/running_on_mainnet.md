@@ -7,7 +7,8 @@
 > image channel under the [owner release decision](releases/v0.1.4.md)
 > are supported there. Do not run a staging release candidate or a locally built image on mainnet.
 
-`v0.1.4` uses protocol key `2045` ([version contract](../endure/protocol/version_contract.py)).
+Mainnet SN30 runs `v0.1.4` on protocol key `2045`. The [`v0.1.5` candidate](releases/v0.1.5.md)
+uses key `2046` on staging pending qualification and a separate owner release decision.
 Miners and validators upgrade together; the [release notes](releases/v0.1.4.md)
 cover the upgrade.
 Supported development uses Python `>=3.12,<3.13` and Bittensor `>=10.5,<11`.
