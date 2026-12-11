@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as _FuturesTimeout
 from contextlib import contextmanager
@@ -40,6 +40,10 @@ _DEFAULT_OPERATION_TIMEOUT_SECONDS = 90.0
 _MAX_ABANDONED_GENERATIONS = 3
 
 
+class _StorageKey(Protocol):
+    def to_hex(self) -> str | None: ...
+
+
 class _PagedSubstrate(Protocol):
     def query_map(
         self,
@@ -52,6 +56,18 @@ class _PagedSubstrate(Protocol):
         max_results: int,
         start_key: str | None,
     ) -> _QueryMapPage: ...
+
+    def create_storage_key(
+        self,
+        pallet: str,
+        storage_function: str,
+        params: list[int | str] | None = None,
+        block_hash: str | None = None,
+    ) -> _StorageKey: ...
+
+    def rpc_request(
+        self, method: str, params: list[object] | None
+    ) -> Mapping[str, object]: ...
 
 
 @runtime_checkable
@@ -96,8 +112,18 @@ class _StorageMapSubtensor(Protocol):
     def get_block_hash(self, block: int | None = None) -> str: ...
 
 
-# The pinned block hash, one page's records and the page's cursor.
-_MapPage = tuple[str, tuple[tuple[object, object], ...], str | None]
+@dataclass(frozen=True, slots=True)
+class _MapPage:
+    """One page read at the pinned block hash, with the node's key listing.
+
+    ``listed`` is the node's own listing of the page's keys: empty for a page
+    without a cursor, and None when the listing could not be read.
+    """
+
+    block_hash: str
+    records: tuple[tuple[object, object], ...]
+    cursor: str | None
+    listed: tuple[str, ...] | None
 
 
 class _NeuronIdentity(Protocol):
@@ -534,7 +560,8 @@ def _map_page_reader(
     def read_page(block_hash: str | None, start_key: str | None) -> _MapPage:
         # Every page reads the block hash the first one pinned.
         pinned = chain.get_block_hash(block) if block_hash is None else block_hash
-        page = chain.substrate.query_map(
+        substrate = chain.substrate
+        page = substrate.query_map(
             module=module,
             storage_function=name,
             params=params,
@@ -544,9 +571,26 @@ def _map_page_reader(
             start_key=start_key,
         )
         records = tuple((key, value) for key, value in page.records)
-        return pinned, records, page.last_key
+        if page.last_key is None:
+            return _MapPage(pinned, records, None, ())
+        # The SDK decodes only the values the node sent back and drops any
+        # listed key without one; listing the same page shows every key.
+        prefix = substrate.create_storage_key(module, name, params, pinned).to_hex()
+        listing = substrate.rpc_request(
+            "state_getKeysPaged",
+            [prefix, _QUERY_MAP_PAGE_SIZE, start_key or prefix, pinned],
+        )
+        return _MapPage(pinned, records, page.last_key, _listed_keys(listing))
 
     return read_page
+
+
+def _listed_keys(response: Mapping[str, object]) -> tuple[str, ...] | None:
+    keys = response.get("result")
+    if not isinstance(keys, list):
+        return None
+    listed = tuple(key for key in keys if isinstance(key, str))
+    return listed if len(listed) == len(keys) else None
 
 
 def _complete_map(
@@ -556,7 +600,8 @@ def _complete_map(
     block_hash: str | None = None
     start_key: str | None = None
     for _page in range(_MAX_QUERY_MAP_PAGES):
-        block_hash, records, last_key = read_page(block_hash, start_key)
+        page = read_page(block_hash, start_key)
+        block_hash, records, last_key = page.block_hash, page.records, page.cursor
         # The SDK sets a page's cursor to its last listed key, so only a page
         # without a cursor ends the map; a short page may not be the last. A
         # cursor with no records means the node listed keys but sent no
@@ -565,11 +610,32 @@ def _complete_map(
             raise UnprovableStorageMap(f"{label} page has keys but no values")
         if last_key is not None and last_key == start_key:
             raise UnprovableStorageMap(f"{label} cursor did not advance")
+        _require_listed_values(page, label)
         yield from records
         if last_key is None:
             return
         start_key = last_key
     raise UnprovableStorageMap(f"{label} has more than {_MAX_QUERY_MAP_PAGES} pages")
+
+
+def _require_listed_values(page: _MapPage, label: str) -> None:
+    """Refuse a page that is not one record for each key the node listed.
+
+    A partial value response still decodes to records and a cursor past the
+    keys it left out, so the page must match the node's listing exactly.
+    """
+    listed = page.listed
+    if listed is None:
+        raise UnprovableStorageMap(f"{label} page has no readable key listing")
+    if page.cursor is not None and (not listed or listed[-1] != page.cursor):
+        raise UnprovableStorageMap(f"{label} page cursor is not its last listed key")
+    keys = [key for key, _value in page.records]
+    # A repeated record cannot stand in for a listed key without a value.
+    distinct = all(key not in keys[:index] for index, key in enumerate(keys))
+    if len(keys) != len(listed) or not distinct:
+        raise UnprovableStorageMap(
+            f"{label} page values do not cover its {len(listed)} listed keys"
+        )
 
 
 class GatedSubtensor(bt.Subtensor):
@@ -710,9 +776,9 @@ class GatedSubtensor(bt.Subtensor):
         """Read a storage map at one block, one gated operation per page.
 
         Pages are fetched as the caller iterates, so a caller that stops
-        early (or bounds its read) spends no further RPCs. A cursor that stops
-        advancing, or a map past the page backstop, raises
-        UnprovableStorageMap.
+        early (or bounds its read) spends no further RPCs. A page without a
+        value for every key the node lists, a cursor that stops advancing, or
+        a map past the page backstop raises UnprovableStorageMap.
         """
         return self._map_entries(
             self._weight_evidence_delegate(),

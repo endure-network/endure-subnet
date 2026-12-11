@@ -353,6 +353,11 @@ def _recipient_preflight(
         raise TreasuryConfigError(
             "the custody coldkey must own only the treasury hotkey on this subnet"
         )
+    if destination.coldkey in facts.hotkeys:
+        raise TreasuryConfigError(
+            "the custody coldkey must be a dedicated coldkey, not a hotkey "
+            "registered on this subnet"
+        )
     if recipient_voted(_CompleteMaps(chain), netuid, uid, destination.hotkey, block):
         raise TreasuryConfigError(
             "the treasury hotkey has set or committed weights, or the chain "

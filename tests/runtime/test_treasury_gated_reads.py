@@ -267,6 +267,53 @@ def test_a_history_page_of_keys_without_values_counts_as_a_vote(
     assert chain.substrate.gated()
 
 
+@pytest.mark.parametrize(
+    ("commits", "withheld", "voted", "starts"),
+    [
+        # Only the first value of a two-key page arrives; the second key holds
+        # the recipient's commit.
+        pytest.param(
+            _commits(VALIDATOR, RECIPIENT),
+            {1},
+            True,
+            [None],
+            id="recipient-value-withheld",
+        ),
+        # Only the second value arrives; the first key holds the commit.
+        pytest.param(
+            _commits(RECIPIENT, VALIDATOR),
+            {0},
+            True,
+            [None],
+            id="recipient-first-value-withheld",
+        ),
+        # Every listed key has its value: complete pages and an empty map route.
+        pytest.param(
+            _commits(*[VALIDATOR] * 3),
+            set(),
+            False,
+            [None, "1", "2"],
+            id="complete-multi-key-pages",
+        ),
+        pytest.param(_commits(), set(), False, [None], id="empty-map"),
+    ],
+)
+def test_a_history_page_missing_a_listed_value_counts_as_a_vote(
+    monkeypatch: pytest.MonkeyPatch,
+    commits: list[tuple[object, object]],
+    withheld: set[int],
+    voted: bool,
+    starts: list[str | None],
+) -> None:
+    monkeypatch.setattr(rate_gate, "_QUERY_MAP_PAGE_SIZE", 2)
+    chain = _TreasuryChain(commits)
+    chain.substrate.values_withheld = withheld
+
+    assert _read(chain) is voted
+    assert [start for _name, start in chain.substrate.reads] == starts
+    assert chain.substrate.gated()
+
+
 @pytest.mark.parametrize("storage_name", ["LastUpdate", "TimelockedWeightCommits"])
 def test_a_decode_error_naming_type_429_is_a_vote_not_a_throttle(
     storage_name: str,

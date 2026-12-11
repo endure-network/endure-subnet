@@ -106,12 +106,12 @@ All checks use one finalized head:
   revoked, so a new deployment votes the legacy split. Any other record,
   including an invalid one, is unexpected: revoke it first.
 - **Recipient:** `update` requires an eligible recipient whose custody coldkey
-  owns no other registered hotkey on the subnet, so it is not also the owner, a
-  validator, or a miner. Its pay must reach the owner validator: custody's
-  `AutoStakeDestination` on the subnet is the owner hotkey, `CollateralLockShare`
-  is 0, and the treasury hotkey has no `MinerCollateral` row. It reports the
-  recipient UID, its permit and own stake, the auto-stake destination, registered
-  UIDs, permit slots, and permitted UIDs.
+  owns no other registered hotkey on the subnet and is not itself one, so it is
+  not also the owner, a validator, or a miner. Its pay must reach the owner
+  validator: custody's `AutoStakeDestination` on the subnet is the owner hotkey,
+  `CollateralLockShare` is 0, and the treasury hotkey has no `MinerCollateral`
+  row. It reports the recipient UID, its permit and own stake, the auto-stake
+  destination, registered UIDs, permit slots, and permitted UIDs.
 - **Upgrade:** `update` requires `--upgraded-validator` hotkeys holding more
   than Kappa of the active permitted validator stake. Yuma clips each weight to
   the level that more than Kappa of that stake supports, so an under-upgraded

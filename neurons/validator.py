@@ -235,6 +235,13 @@ def _read_owner_fact[T](read: Callable[[], T], *, what: str) -> T:
             attempt += 1
 
 
+def _treasury_config_unavailable(error: Exception) -> TreasuryEmissionBlocked:
+    return TreasuryEmissionBlocked(
+        "treasury_config_unavailable",
+        f"treasury configuration unreadable: {safe_error(error)}",
+    )
+
+
 def _cr4_reveal_scan_batch_budget(epoch_length: int) -> int:
     normal_catchup = (
         epoch_length + 1 + CR4_REVEAL_SCAN_BATCH_BLOCKS - 1
@@ -1424,7 +1431,7 @@ class Validator(BaseValidatorNeuron):
                     and any(score > 0 for score in vote.eligible_scores(owner))
                 ):
                     finalized_head = finalized_head or self._read_treasury_fact(
-                        self.gated_subtensor.finalized_head
+                        self.gated_subtensor.finalized_head, block
                     )
                     if finalized_head[0] > block:
                         return self._plan_emission(
@@ -1433,7 +1440,8 @@ class Validator(BaseValidatorNeuron):
                     record = self._read_treasury_fact(
                         lambda: read_treasury_record(
                             self.subtensor, netuid, finalized_head
-                        )
+                        ),
+                        block,
                     )
                 plan_result = allocate_treasury_vote(plan_result, vote, record)
         except TreasurySnapshotError as error:
@@ -1461,21 +1469,18 @@ class Validator(BaseValidatorNeuron):
             return None
         return plan_result
 
-    def _read_treasury_fact[T](self, read: Callable[[], T]) -> T:
+    def _read_treasury_fact[T](self, read: Callable[[], T], block: int) -> T:
         try:
             return _read_owner_fact(read, what="finalized treasury configuration")
-        except (
-            RateLimited,
-            ChainRpcStalled,
-            ChainRpcRestartRequired,
-            TreasurySnapshotError,
-        ):
+        except TreasurySnapshotError:
+            raise
+        except (RateLimited, ChainRpcStalled, ChainRpcRestartRequired) as signal:
+            # sync() still backs off or recovers the transport; until a read
+            # succeeds, health must not keep the previous allocation.
+            self._block_emission(_treasury_config_unavailable(signal), block)
             raise
         except Exception as error:  # noqa: BLE001 — SDK transport errors have several types
-            raise TreasuryEmissionBlocked(
-                "treasury_config_unavailable",
-                f"treasury configuration unreadable: {safe_error(error)}",
-            ) from error
+            raise _treasury_config_unavailable(error) from error
 
     def _read_owner_commitment(
         self, netuid: int, hotkey: str, block: int

@@ -37,6 +37,9 @@ class _QueryMapPage:
     records: list[tuple[object, object]]
     last_key: str | None
 
+class _StorageKey:
+    def to_hex(self) -> str | None: ...
+
 class _Substrate:
     def get_chain_finalised_head(self) -> str: ...
     def get_block_number(self, block_hash: str) -> int: ...
@@ -50,6 +53,16 @@ class _Substrate:
         start_key: str | None = ...,
         page_size: int = ...,
     ) -> _QueryMapPage: ...
+    def create_storage_key(
+        self,
+        pallet: str,
+        storage_function: str,
+        params: list[int | str] | None = ...,
+        block_hash: str | None = ...,
+    ) -> _StorageKey: ...
+    def rpc_request(
+        self, method: str, params: list[object] | None
+    ) -> dict[str, object]: ...
     def compose_call(
         self,
         *,

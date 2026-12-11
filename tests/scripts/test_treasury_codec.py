@@ -23,6 +23,8 @@ from scalecodec.exceptions import (
 )
 from scalecodec.utils.ss58 import ss58_decode, ss58_encode
 
+from endure.base.rate_gate import read_complete_map
+from endure.protocol.chain_evidence import UnprovableStorageMap
 from endure.protocol.consensus_policy import (
     MAINNET_GENESIS_HASH,
     SN30_OWNER_HOTKEY,
@@ -131,6 +133,11 @@ class FinalizedState:
     facts: Snapshot | None = None
     # Storage maps whose node lists keys but sends none of their values.
     missing_values: tuple[str, ...] = ()
+    # The commit map by epoch, when it holds more than the one epoch of
+    # ``subtensor``, and the map entries whose values a node leaves out of
+    # the page that lists them, by storage name.
+    commit_epochs: tuple[tuple[int, list[object]], ...] | None = None
+    withheld: Mapping[str, frozenset[int]] = field(default_factory=dict)
 
 
 def _offline_connection(runtime: Runtime, state: FinalizedState) -> Mock:
@@ -160,7 +167,10 @@ def _offline_connection(runtime: Runtime, state: FinalizedState) -> Mock:
                     "LastUpdate": [state.netuid],
                     "Weights": [state.netuid, uid],
                     "WeightCommits": [state.netuid, RECIPIENT],
-                    "AutoStakeDestination": [CUSTODY, state.netuid],
+                    "AutoStakeDestination": [
+                        state.snapshot.coldkeys[uid],
+                        state.netuid,
+                    ],
                     "CollateralLockShare": [state.netuid],
                 }[name]
             )
@@ -173,14 +183,19 @@ def _offline_connection(runtime: Runtime, state: FinalizedState) -> Mock:
         return key.decode_scale_value(ScaleBytes(raw) if raw is not None else None)
 
     commits = state.subtensor["TimelockedWeightCommits"]
+    epochs = state.commit_epochs
+    if epochs is None:
+        epochs = ((9, commits),) if commits else ()
     collateral = state.subtensor["MinerCollateral"]
     assert isinstance(collateral, list)
     maps = {
-        "TimelockedWeightCommits": PagedStorageMap([(9, commits)] if commits else []),
+        "TimelockedWeightCommits": PagedStorageMap(list(epochs)),
         "MinerCollateral": PagedStorageMap(collateral),
     }
     for name in state.missing_values:
         maps[name].values_missing_from_page = 0
+    for name, withheld in state.withheld.items():
+        maps[name].values_withheld = set(withheld)
 
     def query_map(
         *,
@@ -210,6 +225,22 @@ def _offline_connection(runtime: Runtime, state: FinalizedState) -> Mock:
             max_results=max_results,
             start_key=start_key,
         )
+
+    def create_storage_key(
+        pallet: str,
+        storage_function: str,
+        params: list[int | str] | None = None,
+        block_hash: str | None = None,
+    ) -> object:
+        return maps[storage_function].create_storage_key(
+            pallet, storage_function, params, block_hash
+        )
+
+    def rpc_request(method: str, params: list[object] | None) -> dict[str, object]:
+        """The node's own key listing of one map page."""
+        assert params is not None and isinstance(params[0], str)
+        name = params[0].removeprefix("0xSubtensorModule.")
+        return maps[name].rpc_request(method, params)
 
     def sdk_query_map(
         module: str, name: str, params: list[int | str], block: int
@@ -248,12 +279,16 @@ def _offline_connection(runtime: Runtime, state: FinalizedState) -> Mock:
             "get_chain_finalised_head",
             "get_block_number",
             "query_map",
+            "create_storage_key",
+            "rpc_request",
         ]
     )
     substrate.compose_call.side_effect = codec.compose_call
     substrate.get_chain_finalised_head.return_value = HEAD
     substrate.get_block_number.side_effect = {HEAD: BLOCK}.__getitem__
     substrate.query_map.side_effect = query_map
+    substrate.create_storage_key.side_effect = create_storage_key
+    substrate.rpc_request.side_effect = rpc_request
     chain = Mock(
         spec_set=[
             "substrate",
@@ -901,6 +936,34 @@ def test_update_refuses_a_recipient_whose_pay_would_not_reach_the_owner_validato
     connect.return_value.substrate.compose_call.assert_not_called()
 
 
+@pytest.mark.parametrize("network", ["mainnet", "testnet"])
+def test_update_refuses_a_custody_coldkey_that_is_a_registered_hotkey(
+    runtime: Runtime, capsys: pytest.CaptureFixture[str], network: str
+) -> None:
+    # The treasury hotkey is registered under another validator's hotkey
+    # address, which owns nothing else; every other recipient check passes.
+    snapshot = replace(Snapshot(), coldkeys=(COLD, PEER, VALIDATOR_COLD, PEER_COLD))
+    state = (
+        _mainnet(snapshot)
+        if network == "mainnet"
+        else FinalizedState(snapshot=snapshot)
+    )
+    args = (
+        _mainnet_update()
+        if network == "mainnet"
+        else [*_args("update"), "--signer-coldkey", COLD]
+    )
+    args[args.index("--custody-coldkey") + 1] = PEER
+    connect = _offline_connection(runtime, state)
+
+    assert main(args, connect=connect) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "not a hotkey registered on this subnet" in captured.err
+    connect.return_value.substrate.compose_call.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("payload", "payer", "allowed"),
     [
@@ -1117,6 +1180,150 @@ def test_read_reports_unreadable_recipient_history_as_a_vote(
     assert main(_args("read"), connect=connect) == 0
 
     assert json.loads(capsys.readouterr().out)["recipient_voted"] is voted
+
+
+_COMMIT_PAGES: Final = [
+    # Only the first value of a two-key page arrives; the second key holds
+    # the recipient's commit.
+    pytest.param(
+        ((9, [(VALIDATOR, 950, "0x02", 9)]), (10, [(RECIPIENT, 101, "0x02", 9)])),
+        frozenset({1}),
+        True,
+        id="recipient-value-withheld",
+    ),
+    pytest.param(
+        ((9, [(VALIDATOR, 950, "0x02", 9)]), (10, [(PEER, 951, "0x02", 9)])),
+        frozenset(),
+        False,
+        id="complete-multi-key-page",
+    ),
+    pytest.param((), frozenset(), False, id="empty-map"),
+]
+
+
+@pytest.mark.parametrize(("epochs", "withheld", "voted"), _COMMIT_PAGES)
+def test_update_refuses_a_commit_page_missing_a_listed_value(
+    runtime: Runtime,
+    capsys: pytest.CaptureFixture[str],
+    epochs: tuple[tuple[int, list[object]], ...],
+    withheld: frozenset[int],
+    voted: bool,
+) -> None:
+    state = FinalizedState(
+        commit_epochs=epochs, withheld={"TimelockedWeightCommits": withheld}
+    )
+    connect = _offline_connection(runtime, state)
+
+    code = main([*_args("update"), "--signer-coldkey", COLD], connect=connect)
+
+    captured = capsys.readouterr()
+    compose = connect.return_value.substrate.compose_call
+    if voted:
+        assert code == 1 and captured.out == "" and "set or committed" in captured.err
+        compose.assert_not_called()
+    else:
+        assert code == 0 and json.loads(captured.out)["payload"] == PROPOSED
+        compose.assert_called_once()
+
+
+@pytest.mark.parametrize(("epochs", "withheld", "voted"), _COMMIT_PAGES)
+def test_read_reports_a_commit_page_missing_a_listed_value_as_a_vote(
+    runtime: Runtime,
+    capsys: pytest.CaptureFixture[str],
+    epochs: tuple[tuple[int, list[object]], ...],
+    withheld: frozenset[int],
+    voted: bool,
+) -> None:
+    state = FinalizedState(
+        payload=PROPOSED,
+        commit_epochs=epochs,
+        withheld={"TimelockedWeightCommits": withheld},
+    )
+    connect = _offline_connection(runtime, state)
+
+    assert main(_args("read"), connect=connect) == 0
+
+    assert json.loads(capsys.readouterr().out)["recipient_voted"] is voted
+
+
+class _StorageNode(OfflineCodec):
+    """The SDK's own map paging, served from finalized storage at HEAD."""
+
+    def __init__(
+        self, runtime: Runtime, storage: Mapping[str, str], withheld: frozenset[str]
+    ) -> None:
+        super().__init__(runtime)
+        self.storage = storage
+        self.withheld = withheld
+        self.methods: list[str] = []
+
+    def rpc_request(
+        self,
+        method: str,
+        params: list[object] | None,
+        result_handler: object = None,
+        block_hash: str | None = None,
+    ) -> dict[str, object]:
+        assert params is not None and result_handler is None and block_hash is None
+        self.methods.append(method)
+        if method == "state_getKeysPaged":
+            prefix, count, start, at = params
+            assert isinstance(prefix, str) and isinstance(start, str)
+            assert isinstance(count, int) and at == HEAD
+            keys = sorted(key for key in self.storage if key.startswith(prefix))
+            return {"result": [key for key in keys if key > start][:count]}
+        assert method == "state_queryStorageAt"
+        keys, at = params
+        assert isinstance(keys, list) and at == HEAD
+        # A partial response: the node leaves out the values of some keys.
+        changes = [[key, self.storage[key]] for key in keys if key not in self.withheld]
+        return {"result": [{"block": HEAD, "changes": changes}]}
+
+
+@pytest.mark.parametrize(
+    ("owners", "withheld", "methods"),
+    [
+        pytest.param(
+            (OWNER, VALIDATOR, PEER),
+            (),
+            ["state_getKeysPaged", "state_queryStorageAt"] + ["state_getKeysPaged"] * 2,
+            id="complete-multi-key-page",
+        ),
+        pytest.param(
+            (OWNER, VALIDATOR, PEER),
+            (VALIDATOR,),
+            ["state_getKeysPaged", "state_queryStorageAt", "state_getKeysPaged"],
+            id="value-withheld",
+        ),
+        pytest.param((), (), ["state_getKeysPaged"], id="empty-map"),
+    ],
+)
+def test_sdk_map_pages_are_held_to_the_nodes_key_listing(
+    runtime: Runtime,
+    owners: tuple[str, ...],
+    withheld: tuple[str, ...],
+    methods: list[str],
+) -> None:
+    def key(owner: str) -> str:
+        return f"0x{_storage_address('ChannelReservePayerOf', owner, 504).hex()}"
+
+    storage = {key(owner): f"0x{ss58_decode(COLD, 42)}" for owner in owners}
+    node = _StorageNode(runtime, storage, frozenset(map(key, withheld)))
+    chain = Mock(spec_set=["substrate", "get_block_hash"])
+    chain.substrate = node
+    chain.get_block_hash.side_effect = {BLOCK: HEAD}.__getitem__
+    pages = read_complete_map(
+        chain, "Commitments", "ChannelReservePayerOf", [504], BLOCK
+    )
+
+    if withheld:
+        # The SDK decodes the values that arrived, with its cursor at the
+        # page's last listed key; the node's listing shows the gap.
+        with pytest.raises(UnprovableStorageMap, match="do not cover its 3 listed"):
+            list(pages)
+    else:
+        assert sorted(owner for (owner, _channel), _payer in pages) == sorted(owners)
+    assert node.methods == methods
 
 
 @pytest.mark.parametrize(

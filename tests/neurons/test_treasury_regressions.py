@@ -1,3 +1,4 @@
+import contextlib
 from dataclasses import replace
 from decimal import Decimal
 from types import SimpleNamespace
@@ -6,7 +7,7 @@ from unittest.mock import MagicMock
 import bittensor as bt
 import pytest
 
-from endure.base.rate_gate import AdaptiveRpcGate
+from endure.base.rate_gate import AdaptiveRpcGate, ChainRpcStalled, RateLimited
 from endure.protocol.consensus_policy import TESTNET_GENESIS_HASH
 from endure.scoring.weight_processing import chain_weight_vector
 from endure.scoring.weights import normalize_weights
@@ -15,10 +16,12 @@ from tests.neurons.test_emission_health import _client
 from tests.neurons.test_owner_vote_emission import (
     EARNED,
     OWNER_VOTE_176,
+    ReplayValidator,
     publish_burn,
     record_resolved_scores,
 )
 from tests.neurons.test_treasury_emission import (
+    ROUTED_8000,
     TreasuryReplayChain,
     _start,
 )
@@ -343,14 +346,8 @@ def test_anomalous_prepared_encoding_never_broadcasts(
     assert validator._emission_allocation is None
 
 
-def test_health_clears_allocation_after_refusal_and_when_disabled(
-    storage: Storage,
-    mock_validator_config: bt.Config,
-    enabled: None,
-) -> None:
-    chain = TreasuryReplayChain(storage)
-    record_resolved_scores(storage, chain)
-    validator = _start(chain, mock_validator_config)
+def _serve_health(validator: ReplayValidator, chain: TreasuryReplayChain) -> None:
+    """Give a replay validator the runtime state its /health route reads."""
     validator.rpc_gate = AdaptiveRpcGate()
     validator._service = MagicMock(
         consecutive_universe_failures=0,
@@ -367,6 +364,17 @@ def test_health_clears_allocation_after_refusal_and_when_disabled(
     validator._last_set_weights_ok = None
     validator.metagraph.validator_permit = chain.permits
     validator._mark_tick_progress()
+
+
+def test_health_clears_allocation_after_refusal_and_when_disabled(
+    storage: Storage,
+    mock_validator_config: bt.Config,
+    enabled: None,
+) -> None:
+    chain = TreasuryReplayChain(storage)
+    record_resolved_scores(storage, chain)
+    validator = _start(chain, mock_validator_config)
+    _serve_health(validator, chain)
     with _client(validator) as client:
         chain.finalize(chain.update_text(200, 8000))
         validator.set_weights()
@@ -396,3 +404,71 @@ def test_health_clears_allocation_after_refusal_and_when_disabled(
         runtime = client.get("/health").json()["runtime"]
         assert runtime["emission_mode"] == "disabled"
         assert "emission_allocation" not in runtime
+
+
+@pytest.mark.parametrize("read", ["finalized_head", "recipient_history"])
+@pytest.mark.parametrize("signal", ["rate_limited", "stalled"])
+def test_gate_signal_on_a_treasury_read_clears_the_reported_allocation(
+    storage: Storage,
+    mock_validator_config: bt.Config,
+    enabled: None,
+    monkeypatch: pytest.MonkeyPatch,
+    read: str,
+    signal: str,
+) -> None:
+    chain = TreasuryReplayChain(storage)
+    record_resolved_scores(storage, chain)
+    validator = _start(chain, mock_validator_config)
+    _serve_health(validator, chain)
+    # Each sync() runs only the due weight attempt, at essential priority.
+    chain.priority = lambda _priority: contextlib.nullcontext()
+    monkeypatch.setattr(validator, "check_registered", lambda: None)
+    monkeypatch.setattr(validator, "should_sync_metagraph", lambda: False)
+    monkeypatch.setattr(validator, "should_set_weights", lambda: True)
+    monkeypatch.setattr(validator, "save_state", lambda: None)
+    error = (
+        RateLimited(retry_after_monotonic=5.0, provider_limited=True)
+        if signal == "rate_limited"
+        else ChainRpcStalled(operation_name="query_module", timeout_seconds=90.0)
+    )
+
+    def gate_signal() -> None:
+        raise error
+
+    with _client(validator) as client:
+        chain.finalize(chain.update_text(200, 8000))
+        validator.sync()
+        allocation = client.get("/health").json()["runtime"]["emission_allocation"]
+        assert allocation["treasury_bps"] == 8000
+        attempted = validator._last_weights_attempt
+        throttles = validator._consecutive_provider_throttles
+        chain.confirm_and_pace()
+        chain.finalize(chain.update_text(200, 8000))
+        if read == "finalized_head":
+            chain.before_finality = gate_signal
+        else:
+            chain.history_error = ("LastUpdate", error)
+
+        if isinstance(error, RateLimited):
+            # sync() backs off: the throttle is counted, the attempt not.
+            validator.sync()
+            assert validator._consecutive_provider_throttles == throttles + 1
+        else:
+            # The stall reaches the loop, which recovers the transport.
+            with pytest.raises(ChainRpcStalled) as raised:
+                validator.sync()
+            assert raised.value is error
+
+        runtime = client.get("/health").json()["runtime"]
+        assert "emission_allocation" not in runtime
+        assert runtime["emission_blocked_reason"] == "treasury_config_unavailable"
+        assert validator._last_weights_attempt == attempted
+        assert chain.submissions == [ROUTED_8000]
+
+        # The retried attempt reads the configuration and reports it again.
+        chain.history_error = None
+        validator.sync()
+        runtime = client.get("/health").json()["runtime"]
+        assert runtime["emission_allocation"]["treasury_bps"] == 8000
+        assert runtime["emission_blocked_reason"] is None
+        assert chain.submissions == [ROUTED_8000, ROUTED_8000]

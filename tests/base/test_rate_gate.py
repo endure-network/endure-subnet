@@ -5,6 +5,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import islice
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import bittensor as bt
@@ -374,20 +375,66 @@ class PagedStorageMap:
     Each result keeps a live ``substrate`` back-reference, as the SDK's does:
     iterating one fetches the next page through ``query_map`` on the caller's
     thread, which the recorded thread names expose. Like the SDK, a non-empty
-    page's cursor is its last key and an empty page has none.
+    page's cursor is its last listed key and an empty page has none. The
+    node lists entry ``n`` under key ``str(n)``, through ``query_map`` and
+    through its own ``state_getKeysPaged`` listing alike.
     """
 
     def __init__(self, entries: list[tuple[object, object]]) -> None:
         self.entries = entries
         self.reads: list[tuple[str, str | None]] = []
+        # Thread, start key and block hash of each state_getKeysPaged listing.
+        self.listings: list[tuple[str, str | None, str]] = []
         self.queries: set[tuple[str, str, tuple[int | str, ...], str]] = set()
         self.before_page: Callable[[int], None] | None = None
         # A node may serve fewer records than asked for. A broken one may
         # hand back the start key as the next cursor, or, from some page on,
-        # list keys but send none of their values.
+        # list keys but send none of their values, or leave out the values
+        # of some listed entries while sending the rest.
         self.served_per_page: int | None = None
         self.stall_cursor = False
         self.values_missing_from_page: int | None = None
+        self.values_withheld: set[int] = set()
+        # Rewrites the decoded records, or the raw key listing, a node sends
+        # for the page that starts at the given entry offset.
+        self.rewrite_records: (
+            Callable[[int, list[tuple[object, object]]], list[tuple[object, object]]]
+            | None
+        ) = None
+        self.rewrite_listing: Callable[[int, list[str]], object] | None = None
+
+    def _listed(
+        self, start_key: str | None, page_size: int
+    ) -> tuple[int, list[tuple[object, object]]]:
+        offset = 0 if start_key is None else int(start_key) + 1
+        served = min(page_size, self.served_per_page or page_size)
+        return offset, self.entries[offset : offset + served]
+
+    def create_storage_key(
+        self,
+        pallet: str,
+        storage_function: str,
+        params: list[int | str] | None = None,
+        block_hash: str | None = None,
+    ) -> SimpleNamespace:
+        assert block_hash is not None
+        self.queries.add((pallet, storage_function, tuple(params or ()), block_hash))
+        prefix = f"0x{pallet}.{storage_function}"
+        return SimpleNamespace(to_hex=lambda: prefix)
+
+    def rpc_request(
+        self, method: str, params: list[object] | None
+    ) -> dict[str, object]:
+        assert method == "state_getKeysPaged" and params is not None
+        prefix, page_size, start_key, block_hash = params
+        assert isinstance(prefix, str) and prefix.startswith("0x")
+        assert isinstance(page_size, int) and isinstance(block_hash, str)
+        start = None if start_key == prefix else str(start_key)
+        self.listings.append((threading.current_thread().name, start, block_hash))
+        offset, page = self._listed(start, page_size)
+        listed = [str(offset + index) for index in range(len(page))]
+        rewrite = self.rewrite_listing
+        return {"result": listed if rewrite is None else rewrite(offset, listed)}
 
     def query_map(
         self,
@@ -407,15 +454,20 @@ class PagedStorageMap:
         self.queries.add((module, storage_function, tuple(params), block_hash))
         if self.before_page is not None:
             self.before_page(page_number)
-        offset = 0 if start_key is None else int(start_key) + 1
-        served = min(page_size, self.served_per_page or page_size)
-        page = self.entries[offset : offset + served]
+        offset, page = self._listed(start_key, page_size)
         last_key = str(offset + len(page) - 1) if page else None
         if self.stall_cursor and start_key is not None and page:
             last_key = start_key
         missing = self.values_missing_from_page
         if missing is not None and page_number >= missing:
             page = []
+        page = [
+            entry
+            for index, entry in enumerate(page, offset)
+            if index not in self.values_withheld
+        ]
+        if self.rewrite_records is not None:
+            page = self.rewrite_records(offset, page)
         return QueryMapResult(
             records=[[key, value] for key, value in page],
             page_size=page_size,
@@ -429,10 +481,10 @@ class PagedStorageMap:
         )
 
     def gated(self) -> bool:
-        """Every page was read on the gate's worker thread."""
-        return all(
-            name.startswith("chain-rpc-generation") for name, _start in self.reads
-        )
+        """Every page and key listing was read on the gate's worker thread."""
+        threads = [name for name, _start in self.reads]
+        threads += [name for name, _start, _hash in self.listings]
+        return all(name.startswith("chain-rpc-generation") for name in threads)
 
 
 class _Substrate(PagedStorageMap):
@@ -720,6 +772,10 @@ def test_gated_query_map_reads_every_page_on_the_gate_worker(
 
     assert records == delegate.substrate.entries
     assert [start for _name, start in delegate.substrate.reads] == starts
+    # Each page with a cursor is checked against the node's key listing.
+    assert [
+        (start, block_hash) for _name, start, block_hash in delegate.substrate.listings
+    ] == [(start, "hash-90") for start in starts[:-1]]
     assert delegate.substrate.queries == {("Module", "Map", (7,), "hash-90")}
     assert delegate.substrate.gated()
 
@@ -805,6 +861,90 @@ def test_gated_query_map_refuses_a_map_it_cannot_read_to_its_end(
     # The refused page's records are never returned.
     assert seen == delegate.substrate.entries[:2]
     assert len(delegate.substrate.reads) == 2
+    assert delegate.substrate.gated()
+
+
+def _second_page_repeats_a_record(
+    offset: int, page: list[tuple[object, object]]
+) -> list[tuple[object, object]]:
+    return [page[0]] * len(page) if offset == 2 else page
+
+
+def _second_page_listing_ends_early(offset: int, keys: list[str]) -> object:
+    return keys[:1] if offset == 2 else keys
+
+
+def _second_page_listing_unreadable(offset: int, keys: list[str]) -> object:
+    return [*keys[:1], 3] if offset == 2 else keys
+
+
+@pytest.mark.parametrize(
+    ("withheld", "rewrite_records", "rewrite_listing", "error"),
+    [
+        pytest.param(
+            {3},
+            None,
+            None,
+            "Module.Map page values do not cover its 2 listed keys",
+            id="second-value-withheld",
+        ),
+        pytest.param(
+            {2},
+            None,
+            None,
+            "Module.Map page values do not cover its 2 listed keys",
+            id="first-value-withheld",
+        ),
+        pytest.param(
+            set(),
+            _second_page_repeats_a_record,
+            None,
+            "Module.Map page values do not cover its 2 listed keys",
+            id="value-repeated",
+        ),
+        pytest.param(
+            set(),
+            None,
+            _second_page_listing_ends_early,
+            "Module.Map page cursor is not its last listed key",
+            id="listing-ends-early",
+        ),
+        pytest.param(
+            set(),
+            None,
+            _second_page_listing_unreadable,
+            "Module.Map page has no readable key listing",
+            id="listing-unreadable",
+        ),
+    ],
+)
+def test_gated_query_map_refuses_a_page_without_a_value_for_every_listed_key(
+    monkeypatch: pytest.MonkeyPatch,
+    withheld: set[int],
+    rewrite_records: (
+        Callable[[int, list[tuple[object, object]]], list[tuple[object, object]]] | None
+    ),
+    rewrite_listing: Callable[[int, list[str]], object] | None,
+    error: str,
+) -> None:
+    monkeypatch.setattr(rate_gate, "_QUERY_MAP_PAGE_SIZE", 2)
+    delegate = _Delegate()
+    delegate.substrate.entries = [(f"key-{n}", n) for n in range(5)]
+    # A partial value response still decodes, with the SDK's cursor at the
+    # page's last listed key.
+    delegate.substrate.values_withheld = withheld
+    delegate.substrate.rewrite_records = rewrite_records
+    delegate.substrate.rewrite_listing = rewrite_listing
+    subtensor = GatedSubtensor(delegate, _virtual_gate())
+    seen: list[tuple[object, object]] = []
+
+    with pytest.raises(UnprovableStorageMap, match=error):
+        seen.extend(subtensor.query_map("Module", "Map", [7], 90))
+
+    # The refused page's records are never returned.
+    assert seen == delegate.substrate.entries[:2]
+    assert [start for _name, start in delegate.substrate.reads] == [None, "1"]
+    assert len(delegate.substrate.listings) == 2
     assert delegate.substrate.gated()
 
 
