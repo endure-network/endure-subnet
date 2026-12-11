@@ -8,6 +8,8 @@ needed. Primary purpose: catch pre-v10 lowercase-API drift
 from collections.abc import Iterable, Mapping
 from typing import Any, Self
 
+from async_substrate_interface.types import Runtime
+
 from . import mock as mock
 from .core.types import ExtrinsicResponse
 from .utils.btlogging import logging as logging
@@ -31,28 +33,15 @@ class _ScaleBytes:
 class _ComposedCall:
     data: _ScaleBytes
 
-class _QueryMapPage:
-    """One page of decoded (key, value) records; its cursor is the last key."""
-
-    records: list[tuple[object, object]]
-    last_key: str | None
-
 class _StorageKey:
     def to_hex(self) -> str | None: ...
 
 class _Substrate:
     def get_chain_finalised_head(self) -> str: ...
     def get_block_number(self, block_hash: str) -> int: ...
-    def query_map(
-        self,
-        module: str,
-        storage_function: str,
-        params: list[int | str] | None = ...,
-        block_hash: str | None = ...,
-        max_results: int | None = ...,
-        start_key: str | None = ...,
-        page_size: int = ...,
-    ) -> _QueryMapPage: ...
+    def init_runtime(
+        self, block_hash: str | None = ..., block_id: int | None = ...
+    ) -> Runtime: ...
     def create_storage_key(
         self,
         pallet: str,

@@ -498,23 +498,34 @@ def test_cr4_commit_counts_only_a_canonical_signer(
 
 
 @pytest.mark.parametrize(
-    ("signers", "withheld", "routed"),
+    ("signers", "withheld", "swapped", "routed"),
     [
         # Only the first value of a two-key page arrives; the second key holds
         # the recipient's commit.
         pytest.param(
             ("another_validator", "recipient"),
             {1},
+            {},
             False,
             id="recipient-commit-value-withheld",
+        ),
+        # Both values arrive, but the recipient's listed commit is answered
+        # by another validator's (epoch 9) under a key the node did not list.
+        pytest.param(
+            ("another_validator", "recipient"),
+            set(),
+            {1: 9},
+            False,
+            id="recipient-commit-under-an-unlisted-key",
         ),
         pytest.param(
             ("another_validator", "another_validator"),
             set(),
+            {},
             True,
             id="complete-multi-key-page",
         ),
-        pytest.param((), set(), True, id="empty-map"),
+        pytest.param((), set(), {}, True, id="empty-map"),
     ],
 )
 def test_a_gated_commit_page_missing_a_value_returns_to_the_legacy_vote(
@@ -523,6 +534,7 @@ def test_a_gated_commit_page_missing_a_value_returns_to_the_legacy_vote(
     enabled: None,
     signers: tuple[str, ...],
     withheld: set[int],
+    swapped: dict[int, int],
     routed: bool,
 ) -> None:
     chain = TreasuryReplayChain(storage)
@@ -537,6 +549,10 @@ def test_a_gated_commit_page_missing_a_value_returns_to_the_legacy_vote(
         ]
     )
     pages.values_withheld = withheld
+    pages.values_swapped = {
+        index: (epoch, [(hotkeys["another_validator"], 951, "0x02", 9)])
+        for index, epoch in swapped.items()
+    }
     chain.commit_map = GatedSubtensor(PagedCommitMap(pages), AdaptiveRpcGate())
     chain.finalize(chain.update_text(200, 8000))
 

@@ -268,13 +268,14 @@ def test_a_history_page_of_keys_without_values_counts_as_a_vote(
 
 
 @pytest.mark.parametrize(
-    ("commits", "withheld", "voted", "starts"),
+    ("commits", "withheld", "swapped", "voted", "starts"),
     [
         # Only the first value of a two-key page arrives; the second key holds
         # the recipient's commit.
         pytest.param(
             _commits(VALIDATOR, RECIPIENT),
             {1},
+            {},
             True,
             [None],
             id="recipient-value-withheld",
@@ -283,31 +284,45 @@ def test_a_history_page_of_keys_without_values_counts_as_a_vote(
         pytest.param(
             _commits(RECIPIENT, VALIDATOR),
             {0},
+            {},
             True,
             [None],
             id="recipient-first-value-withheld",
+        ),
+        # Both values arrive, but the recipient's listed commit is answered
+        # by another validator's under a key the node did not list.
+        pytest.param(
+            _commits(VALIDATOR, RECIPIENT),
+            set(),
+            {1: (7, [(VALIDATOR, 951, "0x02", 9)])},
+            True,
+            [None],
+            id="recipient-value-under-an-unlisted-key",
         ),
         # Every listed key has its value: complete pages and an empty map route.
         pytest.param(
             _commits(*[VALIDATOR] * 3),
             set(),
+            {},
             False,
             [None, "1", "2"],
             id="complete-multi-key-pages",
         ),
-        pytest.param(_commits(), set(), False, [None], id="empty-map"),
+        pytest.param(_commits(), set(), {}, False, [None], id="empty-map"),
     ],
 )
 def test_a_history_page_missing_a_listed_value_counts_as_a_vote(
     monkeypatch: pytest.MonkeyPatch,
     commits: list[tuple[object, object]],
     withheld: set[int],
+    swapped: dict[int, tuple[object, object]],
     voted: bool,
     starts: list[str | None],
 ) -> None:
     monkeypatch.setattr(rate_gate, "_QUERY_MAP_PAGE_SIZE", 2)
     chain = _TreasuryChain(commits)
     chain.substrate.values_withheld = withheld
+    chain.substrate.values_swapped = swapped
 
     assert _read(chain) is voted
     assert [start for _name, start in chain.substrate.reads] == starts

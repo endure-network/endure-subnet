@@ -42,6 +42,7 @@ from endure.storage.repository import (
 )
 from endure.storage.tables import weight_emission_batches, weight_emission_rows
 from neurons.validator import Validator
+from tests.base.test_rate_gate import PagedStorageMap
 
 ZERO = Decimal("0")
 CHAIN_IDENTITY = "genesis-a"
@@ -2774,10 +2775,11 @@ class _ChainTransport:
         self.genesis_reads = 0
         self.substrate = MagicMock()
         self.substrate.get_block_number.return_value = 90
-        # An empty map: one SDK QueryMapResult page with no records.
-        self.substrate.query_map.return_value = SimpleNamespace(
-            records=[], last_key=None
-        )
+        # An empty map: the node lists no keys on its first page.
+        empty = PagedStorageMap([])
+        self.substrate.init_runtime.side_effect = empty.init_runtime
+        self.substrate.create_storage_key.side_effect = empty.create_storage_key
+        self.substrate.rpc_request.side_effect = empty.rpc_request
 
     def close(self) -> None:
         return None

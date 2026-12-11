@@ -1346,7 +1346,12 @@ class Validator(BaseValidatorNeuron):
         *,
         finalized_head: tuple[int, str] | None = None,
     ) -> EmissionPlan | None:
-        """Plan identity, permit, strict rate limit and recipient in one snapshot."""
+        """Plan identity, permit, strict rate limit and recipient in one snapshot.
+
+        A treasury read that finds finality past the planning head plans again
+        at a refreshed head, passing the ``finalized_head`` it read.
+        """
+        refresh = finalized_head is not None
         netuid = int(self.config.netuid)
         block = int(self.subtensor.get_current_block())
         self._note_head_block(block)
@@ -1430,19 +1435,34 @@ class Validator(BaseValidatorNeuron):
                     and mode == "scored"
                     and any(score > 0 for score in vote.eligible_scores(owner))
                 ):
-                    finalized_head = finalized_head or self._read_treasury_fact(
-                        self.gated_subtensor.finalized_head, block
-                    )
-                    if finalized_head[0] > block:
-                        return self._plan_emission(
-                            mode, network, finalized_head=finalized_head
+                    try:
+                        finalized_head = finalized_head or self._read_treasury_fact(
+                            self.gated_subtensor.finalized_head
                         )
-                    record = self._read_treasury_fact(
-                        lambda: read_treasury_record(
-                            self.subtensor, netuid, finalized_head
-                        ),
-                        block,
-                    )
+                        if finalized_head[0] > block:
+                            return self._plan_emission(
+                                mode, network, finalized_head=finalized_head
+                            )
+                        record = self._read_treasury_fact(
+                            lambda: read_treasury_record(
+                                self.subtensor, netuid, finalized_head
+                            )
+                        )
+                    except (
+                        RateLimited,
+                        ChainRpcStalled,
+                        ChainRpcRestartRequired,
+                    ) as signal:
+                        # sync() still backs off or recovers the transport; until
+                        # a treasury read succeeds, health must not keep the
+                        # previous allocation. A refresh's signals, from its block
+                        # and metagraph reads too, propagate to the attempt that
+                        # asked for it, which records them once.
+                        if not refresh:
+                            self._block_emission(
+                                _treasury_config_unavailable(signal), block
+                            )
+                        raise
                 plan_result = allocate_treasury_vote(plan_result, vote, record)
         except TreasurySnapshotError as error:
             self._block_emission(
@@ -1469,15 +1489,15 @@ class Validator(BaseValidatorNeuron):
             return None
         return plan_result
 
-    def _read_treasury_fact[T](self, read: Callable[[], T], block: int) -> T:
+    def _read_treasury_fact[T](self, read: Callable[[], T]) -> T:
         try:
             return _read_owner_fact(read, what="finalized treasury configuration")
-        except TreasurySnapshotError:
-            raise
-        except (RateLimited, ChainRpcStalled, ChainRpcRestartRequired) as signal:
-            # sync() still backs off or recovers the transport; until a read
-            # succeeds, health must not keep the previous allocation.
-            self._block_emission(_treasury_config_unavailable(signal), block)
+        except (
+            TreasurySnapshotError,
+            RateLimited,
+            ChainRpcStalled,
+            ChainRpcRestartRequired,
+        ):
             raise
         except Exception as error:  # noqa: BLE001 — SDK transport errors have several types
             raise _treasury_config_unavailable(error) from error
