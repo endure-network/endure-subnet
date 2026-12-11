@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import struct
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Final
 from unittest.mock import Mock
@@ -10,7 +10,6 @@ from unittest.mock import Mock
 import pytest
 from async_substrate_interface import SubstrateInterface
 from async_substrate_interface.errors import StorageFunctionNotFound
-from async_substrate_interface.sync_substrate import QueryMapResult
 from async_substrate_interface.types import Runtime
 from async_substrate_interface.utils.hasher import two_x64_concat, xxh128
 from async_substrate_interface.utils.storage import StorageKey
@@ -23,6 +22,8 @@ from scalecodec.exceptions import (
 )
 from scalecodec.utils.ss58 import ss58_decode, ss58_encode
 
+from endure.base.rate_gate import read_complete_map
+from endure.protocol.chain_evidence import UnprovableStorageMap
 from endure.protocol.consensus_policy import (
     MAINNET_GENESIS_HASH,
     SN30_OWNER_HOTKEY,
@@ -30,7 +31,7 @@ from endure.protocol.consensus_policy import (
 )
 from endure.runtime.treasury_config import read_treasury_record
 from scripts.treasury_preview import main
-from tests.base.test_rate_gate import PagedStorageMap
+from tests.base.test_rate_gate import LiteralRuntime, PagedStorageMap
 from tests.scripts.treasury_metadata_v497 import treasury_runtime
 
 OWNER: Final = SN30_OWNER_HOTKEY
@@ -131,6 +132,15 @@ class FinalizedState:
     facts: Snapshot | None = None
     # Storage maps whose node lists keys but sends none of their values.
     missing_values: tuple[str, ...] = ()
+    # The commit map by epoch, when it holds more than the one epoch of
+    # ``subtensor``. By storage name: the map entries whose values a node
+    # leaves out of the page that lists them, and those it answers with
+    # another entry under a key it did not list.
+    commit_epochs: tuple[tuple[int, list[object]], ...] | None = None
+    withheld: Mapping[str, frozenset[int]] = field(default_factory=dict)
+    swapped: Mapping[str, Mapping[int, tuple[object, object]]] = field(
+        default_factory=dict
+    )
 
 
 def _offline_connection(runtime: Runtime, state: FinalizedState) -> Mock:
@@ -160,7 +170,10 @@ def _offline_connection(runtime: Runtime, state: FinalizedState) -> Mock:
                     "LastUpdate": [state.netuid],
                     "Weights": [state.netuid, uid],
                     "WeightCommits": [state.netuid, RECIPIENT],
-                    "AutoStakeDestination": [CUSTODY, state.netuid],
+                    "AutoStakeDestination": [
+                        state.snapshot.coldkeys[uid],
+                        state.netuid,
+                    ],
                     "CollateralLockShare": [state.netuid],
                 }[name]
             )
@@ -173,27 +186,36 @@ def _offline_connection(runtime: Runtime, state: FinalizedState) -> Mock:
         return key.decode_scale_value(ScaleBytes(raw) if raw is not None else None)
 
     commits = state.subtensor["TimelockedWeightCommits"]
+    epochs = state.commit_epochs
+    if epochs is None:
+        epochs = ((9, commits),) if commits else ()
     collateral = state.subtensor["MinerCollateral"]
     assert isinstance(collateral, list)
     maps = {
-        "TimelockedWeightCommits": PagedStorageMap([(9, commits)] if commits else []),
-        "MinerCollateral": PagedStorageMap(collateral),
+        "TimelockedWeightCommits": PagedStorageMap(list(epochs)),
+        "MinerCollateral": PagedStorageMap(collateral, params=2),
     }
     for name in state.missing_values:
         maps[name].values_missing_from_page = 0
+    for name, withheld in state.withheld.items():
+        maps[name].values_withheld = set(withheld)
+    for name, swapped in state.swapped.items():
+        maps[name].values_swapped = dict(swapped)
 
-    def query_map(
-        *,
-        module: str,
+    def init_runtime(
+        block_hash: str | None = None, block_id: int | None = None
+    ) -> LiteralRuntime:
+        assert block_hash == HEAD and block_id is None
+        return LiteralRuntime(lambda name: maps[name].params)
+
+    def create_storage_key(
+        pallet: str,
         storage_function: str,
-        params: list[int | str],
-        block_hash: str,
-        page_size: int,
-        max_results: int,
-        start_key: str | None,
-    ) -> QueryMapResult:
-        """One SDK page per call, as validators read maps."""
-        assert module == "SubtensorModule" and block_hash == HEAD
+        params: list[int | str] | None = None,
+        block_hash: str | None = None,
+    ) -> object:
+        """Map pages are read at HEAD, as validators read them."""
+        assert pallet == "SubtensorModule" and block_hash == HEAD
         assert (
             params
             == {
@@ -201,30 +223,20 @@ def _offline_connection(runtime: Runtime, state: FinalizedState) -> Mock:
                 "MinerCollateral": [state.netuid, RECIPIENT],
             }[storage_function]
         )
-        return maps[storage_function].query_map(
-            module=module,
-            storage_function=storage_function,
-            params=params,
-            block_hash=block_hash,
-            page_size=page_size,
-            max_results=max_results,
-            start_key=start_key,
+        return maps[storage_function].create_storage_key(
+            pallet, storage_function, params, block_hash
         )
 
-    def sdk_query_map(
-        module: str, name: str, params: list[int | str], block: int
-    ) -> QueryMapResult:
-        """``bt.Subtensor.query_map``, which the preview must not page through:
-        its SDK iterator stops at the first empty page, cursor or not."""
-        return substrate.query_map(
-            module=module,
-            storage_function=name,
-            params=params,
-            block_hash=chain.get_block_hash(block),
-            page_size=100,
-            max_results=100,
-            start_key=None,
+    def rpc_request(method: str, params: list[object] | None) -> dict[str, object]:
+        """A key listing or storage query of one map page, by its key prefix."""
+        assert params is not None
+        keys = params[0] if isinstance(params[0], list) else [params[0]]
+        name = next(
+            name
+            for name in maps
+            if str(keys[0]).startswith(f"0xSubtensorModule.{name}")
         )
+        return maps[name].rpc_request(method, params)
 
     def metagraph(netuid: int, *, selected_indices: list[int], block: int) -> Snapshot:
         assert netuid == state.netuid
@@ -242,18 +254,24 @@ def _offline_connection(runtime: Runtime, state: FinalizedState) -> Mock:
         return {"info": {"fields": [{f"Raw{len(raw)}": f"0x{raw.hex()}"}]}}
 
     codec = OfflineCodec(runtime)
+    # Neither the SDK's own map paging nor ``bt.Subtensor.query_map`` is
+    # here: their iterators stop at the first empty page, cursor or not.
     substrate = Mock(
         spec_set=[
             "compose_call",
             "get_chain_finalised_head",
             "get_block_number",
-            "query_map",
+            "init_runtime",
+            "create_storage_key",
+            "rpc_request",
         ]
     )
     substrate.compose_call.side_effect = codec.compose_call
     substrate.get_chain_finalised_head.return_value = HEAD
     substrate.get_block_number.side_effect = {HEAD: BLOCK}.__getitem__
-    substrate.query_map.side_effect = query_map
+    substrate.init_runtime.side_effect = init_runtime
+    substrate.create_storage_key.side_effect = create_storage_key
+    substrate.rpc_request.side_effect = rpc_request
     chain = Mock(
         spec_set=[
             "substrate",
@@ -261,7 +279,6 @@ def _offline_connection(runtime: Runtime, state: FinalizedState) -> Mock:
             "get_block_hash",
             "get_metagraph_info",
             "query_module",
-            "query_map",
             "get_commitment_metadata",
             "get_stake",
             "close",
@@ -275,7 +292,6 @@ def _offline_connection(runtime: Runtime, state: FinalizedState) -> Mock:
     }.__getitem__
     chain.get_metagraph_info.side_effect = metagraph
     chain.query_module.side_effect = query_module
-    chain.query_map.side_effect = sdk_query_map
     chain.get_commitment_metadata.side_effect = legacy
     return Mock(return_value=chain)
 
@@ -901,6 +917,34 @@ def test_update_refuses_a_recipient_whose_pay_would_not_reach_the_owner_validato
     connect.return_value.substrate.compose_call.assert_not_called()
 
 
+@pytest.mark.parametrize("network", ["mainnet", "testnet"])
+def test_update_refuses_a_custody_coldkey_that_is_a_registered_hotkey(
+    runtime: Runtime, capsys: pytest.CaptureFixture[str], network: str
+) -> None:
+    # The treasury hotkey is registered under another validator's hotkey
+    # address, which owns nothing else; every other recipient check passes.
+    snapshot = replace(Snapshot(), coldkeys=(COLD, PEER, VALIDATOR_COLD, PEER_COLD))
+    state = (
+        _mainnet(snapshot)
+        if network == "mainnet"
+        else FinalizedState(snapshot=snapshot)
+    )
+    args = (
+        _mainnet_update()
+        if network == "mainnet"
+        else [*_args("update"), "--signer-coldkey", COLD]
+    )
+    args[args.index("--custody-coldkey") + 1] = PEER
+    connect = _offline_connection(runtime, state)
+
+    assert main(args, connect=connect) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "not a hotkey registered on this subnet" in captured.err
+    connect.return_value.substrate.compose_call.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("payload", "payer", "allowed"),
     [
@@ -999,7 +1043,7 @@ def _history_outage(connect: Mock) -> None:
         return read(module, name, params, block)
 
     chain.query_module.side_effect = query_module
-    chain.substrate.query_map.side_effect = OSError("history node unreachable")
+    chain.substrate.rpc_request.side_effect = OSError("history node unreachable")
 
 
 @pytest.mark.parametrize(
@@ -1044,8 +1088,9 @@ def test_update_reads_only_the_proposed_recipients_history(
     assert json.loads(capsys.readouterr().out)["payload"] == PROPOSED
     names = [call.args[1] for call in chain.query_module.call_args_list]
     assert names.count("BlockAtRegistration") == 1
-    # One page each of the commit map and the collateral map.
-    assert chain.substrate.query_map.call_count == 2
+    # One page each of the commit map and the collateral map, both empty.
+    methods = [call.args[0] for call in chain.substrate.rpc_request.call_args_list]
+    assert methods == ["state_getKeysPaged"] * 2
 
 
 @pytest.mark.parametrize(
@@ -1060,7 +1105,7 @@ def test_update_reads_only_the_proposed_recipients_history(
         pytest.param(
             "MinerCollateral",
             [((30, RECIPIENT, CUSTODY), {"locked": 1})],
-            "MinerCollateral page has keys but no values",
+            "MinerCollateral page has a listed key without a value",
             id="collateral-keys-without-values",
         ),
         pytest.param("TimelockedWeightCommits", [], None, id="empty-commit-map"),
@@ -1074,8 +1119,8 @@ def test_update_refuses_a_recipient_map_it_cannot_read_to_its_end(
     entries: list[object],
     error: str | None,
 ) -> None:
-    # The node withholds every value of the map: listed keys come back as a
-    # page with no records but a cursor, an empty map as a page with neither.
+    # The node withholds every value of the map: it lists a page of keys
+    # but answers none of them; an empty map lists no keys at all.
     state = FinalizedState(
         subtensor=subtensor_facts(**{storage: entries}), missing_values=(storage,)
     )
@@ -1117,6 +1162,233 @@ def test_read_reports_unreadable_recipient_history_as_a_vote(
     assert main(_args("read"), connect=connect) == 0
 
     assert json.loads(capsys.readouterr().out)["recipient_voted"] is voted
+
+
+_COMMIT_PAGES: Final = [
+    # Only the first value of a two-key page arrives; the second key holds
+    # the recipient's commit.
+    pytest.param(
+        ((9, [(VALIDATOR, 950, "0x02", 9)]), (10, [(RECIPIENT, 101, "0x02", 9)])),
+        frozenset({1}),
+        {},
+        True,
+        id="recipient-value-withheld",
+    ),
+    # As many values as listed keys, but the recipient's listed commit is
+    # answered by another validator's under a key the node did not list.
+    pytest.param(
+        ((9, [(VALIDATOR, 950, "0x02", 9)]), (10, [(RECIPIENT, 101, "0x02", 9)])),
+        frozenset(),
+        {1: (11, [(PEER, 951, "0x02", 9)])},
+        True,
+        id="recipient-value-under-an-unlisted-key",
+    ),
+    pytest.param(
+        ((9, [(VALIDATOR, 950, "0x02", 9)]), (10, [(PEER, 951, "0x02", 9)])),
+        frozenset(),
+        {},
+        False,
+        id="complete-multi-key-page",
+    ),
+    pytest.param((), frozenset(), {}, False, id="empty-map"),
+]
+
+
+@pytest.mark.parametrize(("epochs", "withheld", "swapped", "voted"), _COMMIT_PAGES)
+def test_update_refuses_a_commit_page_missing_a_listed_value(
+    runtime: Runtime,
+    capsys: pytest.CaptureFixture[str],
+    epochs: tuple[tuple[int, list[object]], ...],
+    withheld: frozenset[int],
+    swapped: Mapping[int, tuple[object, object]],
+    voted: bool,
+) -> None:
+    state = FinalizedState(
+        commit_epochs=epochs,
+        withheld={"TimelockedWeightCommits": withheld},
+        swapped={"TimelockedWeightCommits": swapped},
+    )
+    connect = _offline_connection(runtime, state)
+
+    code = main([*_args("update"), "--signer-coldkey", COLD], connect=connect)
+
+    captured = capsys.readouterr()
+    compose = connect.return_value.substrate.compose_call
+    if voted:
+        assert code == 1 and captured.out == "" and "set or committed" in captured.err
+        compose.assert_not_called()
+    else:
+        assert code == 0 and json.loads(captured.out)["payload"] == PROPOSED
+        compose.assert_called_once()
+
+
+@pytest.mark.parametrize(("epochs", "withheld", "swapped", "voted"), _COMMIT_PAGES)
+def test_read_reports_a_commit_page_missing_a_listed_value_as_a_vote(
+    runtime: Runtime,
+    capsys: pytest.CaptureFixture[str],
+    epochs: tuple[tuple[int, list[object]], ...],
+    withheld: frozenset[int],
+    swapped: Mapping[int, tuple[object, object]],
+    voted: bool,
+) -> None:
+    state = FinalizedState(
+        payload=PROPOSED,
+        commit_epochs=epochs,
+        withheld={"TimelockedWeightCommits": withheld},
+        swapped={"TimelockedWeightCommits": swapped},
+    )
+    connect = _offline_connection(runtime, state)
+
+    assert main(_args("read"), connect=connect) == 0
+
+    assert json.loads(capsys.readouterr().out)["recipient_voted"] is voted
+
+
+class _StorageNode(OfflineCodec):
+    """Finalized storage at HEAD, served over the node RPCs a map read makes.
+
+    ``answer`` rewrites the [key, value] changes of each storage query.
+    """
+
+    def __init__(
+        self,
+        runtime: Runtime,
+        storage: Mapping[str, str],
+        answer: Callable[[list[list[str | None]]], list[list[str | None]]],
+    ) -> None:
+        super().__init__(runtime)
+        self.storage = storage
+        self.answer = answer
+        self.methods: list[str] = []
+
+    def rpc_request(
+        self,
+        method: str,
+        params: list[object] | None,
+        result_handler: object = None,
+        block_hash: str | None = None,
+    ) -> dict[str, object]:
+        assert params is not None and result_handler is None and block_hash is None
+        self.methods.append(method)
+        if method == "state_getKeysPaged":
+            prefix, count, start, at = params
+            assert isinstance(prefix, str) and isinstance(start, str)
+            assert isinstance(count, int) and at == HEAD
+            keys = sorted(key for key in self.storage if key.startswith(prefix))
+            return {"result": [key for key in keys if key > start][:count]}
+        assert method == "state_queryStorageAt"
+        keys, at = params
+        assert isinstance(keys, list) and at == HEAD
+        changes: list[list[str | None]] = [[key, self.storage[key]] for key in keys]
+        return {"result": [{"block": HEAD, "changes": self.answer(changes)}]}
+
+
+def _payer_key(owner: str) -> str:
+    return f"0x{_storage_address('ChannelReservePayerOf', owner, 504).hex()}"
+
+
+def _every_value(changes: list[list[str | None]]) -> list[list[str | None]]:
+    return changes
+
+
+def _validator_withheld(changes: list[list[str | None]]) -> list[list[str | None]]:
+    return [change for change in changes if change[0] != _payer_key(VALIDATOR)]
+
+
+def _validator_under_an_unlisted_key(
+    changes: list[list[str | None]],
+) -> list[list[str | None]]:
+    # As many values as listed keys; the validator's comes back under a key
+    # of the same map that the node never listed.
+    unlisted = _payer_key(COLD)
+    return [
+        [unlisted if key == _payer_key(VALIDATOR) else key, value]
+        for key, value in changes
+    ]
+
+
+def _owner_repeated(changes: list[list[str | None]]) -> list[list[str | None]]:
+    owner = next(change for change in changes if change[0] == _payer_key(OWNER))
+    return [
+        owner if key == _payer_key(VALIDATOR) else [key, value]
+        for key, value in changes
+    ]
+
+
+def _validator_null(changes: list[list[str | None]]) -> list[list[str | None]]:
+    return [
+        [key, None if key == _payer_key(VALIDATOR) else value] for key, value in changes
+    ]
+
+
+# One page: its key listing, then one storage query for its values.
+_ONE_PAGE: Final = ["state_getKeysPaged", "state_queryStorageAt"]
+
+
+@pytest.mark.parametrize(
+    ("owners", "answer", "error", "methods"),
+    [
+        pytest.param(
+            (OWNER, VALIDATOR, PEER),
+            _every_value,
+            None,
+            [*_ONE_PAGE, "state_getKeysPaged"],
+            id="complete-multi-key-page",
+        ),
+        pytest.param(
+            (OWNER, VALIDATOR, PEER),
+            _validator_withheld,
+            "page has a listed key without a value",
+            _ONE_PAGE,
+            id="value-withheld",
+        ),
+        pytest.param(
+            (OWNER, VALIDATOR, PEER),
+            _validator_under_an_unlisted_key,
+            "page has a value for an unlisted key",
+            _ONE_PAGE,
+            id="value-under-an-unlisted-key",
+        ),
+        pytest.param(
+            (OWNER, VALIDATOR, PEER),
+            _owner_repeated,
+            "page has two values for one listed key",
+            _ONE_PAGE,
+            id="value-repeated",
+        ),
+        pytest.param(
+            (OWNER, VALIDATOR, PEER),
+            _validator_null,
+            "page has a listed key without a value",
+            _ONE_PAGE,
+            id="null-value",
+        ),
+        pytest.param((), _every_value, None, ["state_getKeysPaged"], id="empty-map"),
+    ],
+)
+def test_map_pages_match_raw_values_to_the_nodes_key_listing(
+    runtime: Runtime,
+    owners: tuple[str, ...],
+    answer: Callable[[list[list[str | None]]], list[list[str | None]]],
+    error: str | None,
+    methods: list[str],
+) -> None:
+    storage = {_payer_key(owner): f"0x{ss58_decode(COLD, 42)}" for owner in owners}
+    node = _StorageNode(runtime, storage, answer)
+    chain = Mock(spec_set=["substrate", "get_block_hash"])
+    chain.substrate = node
+    chain.get_block_hash.side_effect = {BLOCK: HEAD}.__getitem__
+    pages = read_complete_map(
+        chain, "Commitments", "ChannelReservePayerOf", [504], BLOCK
+    )
+
+    if error is None:
+        assert sorted(owner for (owner, _channel), _payer in pages) == sorted(owners)
+    else:
+        # Raw keys are matched to the listing first: no record is returned.
+        with pytest.raises(UnprovableStorageMap, match=error):
+            next(pages)
+    assert node.methods == methods
 
 
 @pytest.mark.parametrize(

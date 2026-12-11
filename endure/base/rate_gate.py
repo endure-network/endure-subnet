@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as _FuturesTimeout
 from contextlib import contextmanager
@@ -16,6 +16,9 @@ from itertools import islice
 from typing import Protocol, TypedDict, runtime_checkable
 
 import bittensor as bt
+from async_substrate_interface.errors import StorageFunctionNotFound
+from async_substrate_interface.types import Runtime
+from async_substrate_interface.utils.decoding import decode_query_map
 
 from endure.base.cr4_schedule import Cr4EpochSchedule, cr4_reveal_deadline_block
 from endure.protocol.chain_evidence import SCALE_DECODE_ERRORS, UnprovableStorageMap
@@ -40,18 +43,24 @@ _DEFAULT_OPERATION_TIMEOUT_SECONDS = 90.0
 _MAX_ABANDONED_GENERATIONS = 3
 
 
+class _StorageKey(Protocol):
+    def to_hex(self) -> str | None: ...
+
+
 class _PagedSubstrate(Protocol):
-    def query_map(
+    def init_runtime(self, block_hash: str | None = None) -> Runtime: ...
+
+    def create_storage_key(
         self,
-        *,
-        module: str,
+        pallet: str,
         storage_function: str,
-        params: list[int | str],
-        block_hash: str,
-        page_size: int,
-        max_results: int,
-        start_key: str | None,
-    ) -> _QueryMapPage: ...
+        params: list[int | str] | None = None,
+        block_hash: str | None = None,
+    ) -> _StorageKey: ...
+
+    def rpc_request(
+        self, method: str, params: list[object] | None
+    ) -> Mapping[str, object]: ...
 
 
 @runtime_checkable
@@ -73,20 +82,6 @@ class _EventRecord(_EventPayload, total=False):
     event: _EventPayload
 
 
-class _QueryMapPage(Protocol):
-    """One decoded page of an SDK ``query_map`` result.
-
-    Iterating the SDK result fetches later pages on the caller's thread,
-    outside the gate, so the gate reads only these two fields.
-    """
-
-    @property
-    def records(self) -> Sequence[Sequence[object]]: ...
-
-    @property
-    def last_key(self) -> str | None: ...
-
-
 class _StorageMapSubtensor(Protocol):
     """What a paged storage map read needs from an SDK subtensor."""
 
@@ -96,8 +91,26 @@ class _StorageMapSubtensor(Protocol):
     def get_block_hash(self, block: int | None = None) -> str: ...
 
 
-# The pinned block hash, one page's records and the page's cursor.
-_MapPage = tuple[str, tuple[tuple[object, object], ...], str | None]
+@dataclass(frozen=True, slots=True)
+class _MapPage:
+    """One page read at the pinned block hash: a record for each listed key.
+
+    ``cursor`` is the page's last listed key, and None once the node lists
+    no keys after the previous page's cursor.
+    """
+
+    block_hash: str
+    records: tuple[tuple[object, object], ...]
+    cursor: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _MapLayout:
+    """A storage map's key and value types in the runtime at the pinned block."""
+
+    param_types: list[str]
+    key_hashers: list[str]
+    value_type: str
 
 
 class _NeuronIdentity(Protocol):
@@ -531,22 +544,129 @@ def _map_page_reader(
     params: list[int | str],
     block: int | None,
 ) -> Callable[[str | None, str | None], _MapPage]:
+    label = f"{module}.{name}"
+
     def read_page(block_hash: str | None, start_key: str | None) -> _MapPage:
         # Every page reads the block hash the first one pinned.
         pinned = chain.get_block_hash(block) if block_hash is None else block_hash
-        page = chain.substrate.query_map(
-            module=module,
-            storage_function=name,
-            params=params,
-            block_hash=pinned,
-            page_size=_QUERY_MAP_PAGE_SIZE,
-            max_results=_QUERY_MAP_PAGE_SIZE,
-            start_key=start_key,
+        substrate = chain.substrate
+        runtime = substrate.init_runtime(block_hash=pinned)
+        layout = _map_layout(runtime, module, name, len(params))
+        prefix = substrate.create_storage_key(module, name, params, pinned).to_hex()
+        if not prefix:
+            raise UnprovableStorageMap(f"{label} has no storage key prefix")
+        listed = _listed_keys(
+            substrate.rpc_request(
+                "state_getKeysPaged",
+                [prefix, _QUERY_MAP_PAGE_SIZE, start_key or prefix, pinned],
+            ),
+            prefix,
+            label,
         )
-        records = tuple((key, value) for key, value in page.records)
-        return pinned, records, page.last_key
+        if not listed:
+            return _MapPage(pinned, (), None)
+        changes = _listed_values(
+            substrate.rpc_request("state_queryStorageAt", [list(listed), pinned]),
+            listed,
+            label,
+        )
+        records = decode_query_map(
+            changes,
+            prefix,
+            runtime,
+            layout.param_types,
+            params,
+            layout.value_type,
+            layout.key_hashers,
+            False,
+        )
+        return _MapPage(
+            pinned, tuple((key, value) for key, value in records), listed[-1]
+        )
 
     return read_page
+
+
+def _map_layout(runtime: Runtime, module: str, name: str, params: int) -> _MapLayout:
+    """Read the map's layout, refusing it as the SDK's own ``query_map`` does.
+
+    The same checks in the same order raise the same errors, so a runtime
+    whose map changed shape is still reported as an unsupported schema.
+    """
+    pallet = runtime.metadata.get_metadata_pallet(module)
+    if not pallet:
+        raise ValueError(f'Pallet "{module}" not found')
+    storage = pallet.get_storage_function(name)
+    if not storage:
+        raise StorageFunctionNotFound(f'Storage function "{module}.{name}" not found')
+    value_type = storage.get_value_type_string()
+    param_types = storage.get_params_type_string()
+    key_hashers = storage.get_param_hashers()
+    if len(param_types) == 0:
+        raise ValueError("Given storage function is not a map")
+    if params > len(param_types) - 1:
+        raise ValueError(
+            f"Storage function map can accept max {len(param_types) - 1} "
+            f"parameters, {params} given"
+        )
+    return _MapLayout(param_types, key_hashers, value_type)
+
+
+def _listed_keys(
+    response: Mapping[str, object], prefix: str, label: str
+) -> tuple[str, ...]:
+    """The node's listing of one page: distinct raw keys under the map prefix."""
+    keys = response.get("result")
+    if not isinstance(keys, list):
+        raise UnprovableStorageMap(f"{label} page has no readable key listing")
+    listed = tuple(
+        key for key in keys if isinstance(key, str) and key.startswith(prefix)
+    )
+    if len(listed) != len(keys) or len(set(listed)) != len(listed):
+        raise UnprovableStorageMap(f"{label} page has no readable key listing")
+    return listed
+
+
+def _listed_values(
+    response: Mapping[str, object], listed: tuple[str, ...], label: str
+) -> list[tuple[str, str]]:
+    """Return exactly one raw value per listed key, in listing order.
+
+    A value response can leave out a listed key yet keep its count by
+    repeating a key or adding one the node did not list. Decoded records
+    would then cover the page, and the cursor would move past a key no record
+    holds, so raw keys are matched to the listing before anything decodes.
+    """
+    groups = response.get("result")
+    if not isinstance(groups, list):
+        raise UnprovableStorageMap(f"{label} page has no readable values")
+    wanted = set(listed)
+    values: dict[str, str] = {}
+    for group in groups:
+        changes = group.get("changes") if isinstance(group, dict) else None
+        if not isinstance(changes, list):
+            raise UnprovableStorageMap(f"{label} page has no readable values")
+        for change in changes:
+            match change:
+                case [str() as key, _] if key not in wanted:
+                    raise UnprovableStorageMap(
+                        f"{label} page has a value for an unlisted key"
+                    )
+                case [str() as key, _] if key in values:
+                    raise UnprovableStorageMap(
+                        f"{label} page has two values for one listed key"
+                    )
+                case [str() as key, str() as value]:
+                    values[key] = value
+                case [str(), None]:
+                    raise UnprovableStorageMap(
+                        f"{label} page has a listed key without a value"
+                    )
+                case _:
+                    raise UnprovableStorageMap(f"{label} page has no readable values")
+    if len(values) != len(listed):
+        raise UnprovableStorageMap(f"{label} page has a listed key without a value")
+    return [(key, values[key]) for key in listed]
 
 
 def _complete_map(
@@ -556,13 +676,10 @@ def _complete_map(
     block_hash: str | None = None
     start_key: str | None = None
     for _page in range(_MAX_QUERY_MAP_PAGES):
-        block_hash, records, last_key = read_page(block_hash, start_key)
-        # The SDK sets a page's cursor to its last listed key, so only a page
-        # without a cursor ends the map; a short page may not be the last. A
-        # cursor with no records means the node listed keys but sent no
-        # values: moving past it would skip them.
-        if last_key is not None and not records:
-            raise UnprovableStorageMap(f"{label} page has keys but no values")
+        page = read_page(block_hash, start_key)
+        block_hash, records, last_key = page.block_hash, page.records, page.cursor
+        # A page's cursor is its last listed key, so only a page that lists
+        # no keys ends the map; a short page may not be the last.
         if last_key is not None and last_key == start_key:
             raise UnprovableStorageMap(f"{label} cursor did not advance")
         yield from records
@@ -710,8 +827,9 @@ class GatedSubtensor(bt.Subtensor):
         """Read a storage map at one block, one gated operation per page.
 
         Pages are fetched as the caller iterates, so a caller that stops
-        early (or bounds its read) spends no further RPCs. A cursor that stops
-        advancing, or a map past the page backstop, raises
+        early (or bounds its read) spends no further RPCs. A page whose
+        values are not exactly one for each key the node lists, a cursor that
+        stops advancing, or a map past the page backstop raises
         UnprovableStorageMap.
         """
         return self._map_entries(

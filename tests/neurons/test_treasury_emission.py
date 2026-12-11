@@ -16,6 +16,7 @@ from scalecodec.exceptions import (
 from scalecodec.utils.ss58 import ss58_decode
 
 from endure.assessment.schemas.subnet_alpha_risk import RISK_SCHEMA_ID
+from endure.base.rate_gate import AdaptiveRpcGate, GatedSubtensor
 from endure.protocol.consensus_policy import MAINNET_GENESIS_HASH
 from endure.runtime import treasury_config
 from endure.runtime.treasury_config import TREASURY_CHANNEL
@@ -26,6 +27,7 @@ from endure.runtime.treasury_emission import (
 )
 from endure.scoring.emission_policy import OwnerState
 from endure.storage.repository import Storage
+from tests.base.test_rate_gate import PagedStorageMap
 from tests.neurons.test_owner_vote_emission import (
     EARNED,
     OWNER_VOTE_176,
@@ -61,6 +63,9 @@ class TreasuryReplayChain(ReplayChain):
         self.histories = [never_voted(self.registered_at)]
         # A finalized history read that raises, by storage name.
         self.history_error: tuple[str, Exception] | None = None
+        # When set, the CR4 commit map is read through this production
+        # facade, page by page, instead of from the replayed histories.
+        self.commit_map: GatedSubtensor | None = None
 
     def update_text(self, earned: int, treasury: int) -> str:
         uid = self.treasury
@@ -141,6 +146,8 @@ class TreasuryReplayChain(ReplayChain):
         assert (module, name) == ("SubtensorModule", "TimelockedWeightCommits")
         assert block == self.finalized
         self._raise_history_error(name)
+        if self.commit_map is not None:
+            return self.commit_map.query_map(module, name, params, block)
         return [(7, self._mechanism(params)[name])]
 
     def _raise_history_error(self, name: str) -> None:
@@ -175,6 +182,36 @@ class TreasuryReplayChain(ReplayChain):
                 assert hotkey == self.hotkeys[treasury]
                 return self._mechanism(params)["WeightCommits"]
         raise AssertionError(f"unexpected finalized read {name} {params}")
+
+
+class PagedCommitMap(bt.Subtensor):
+    """The SDK subtensor behind a GatedSubtensor that reads only the commit map."""
+
+    def __init__(self, pages: PagedStorageMap) -> None:
+        self.substrate = pages
+
+    def close(self) -> None:
+        return None
+
+    def get_block_hash(self, block: int | None = None) -> str:
+        assert block is not None
+        return f"0x{block:064x}"
+
+    # Present for the gate's weight-evidence protocol; map reads skip them.
+    def commit_reveal_enabled(self, *, netuid: int) -> bool:
+        raise AssertionError("not a commit map read")
+
+    def get_hyperparameter(self, *, param_name: str, netuid: int, block: int) -> None:
+        raise AssertionError("not a commit map read")
+
+    def weights(self, *, netuid: int, block: int) -> list[object]:
+        raise AssertionError("not a commit map read")
+
+    def neurons_lite(self, netuid: int, block: int) -> list[object]:
+        raise AssertionError("not a commit map read")
+
+    def get_timelocked_weight_commits(self, *, netuid: int, block: int) -> list[object]:
+        raise AssertionError("not a commit map read")
 
 
 def never_voted(registered_at: int) -> dict[str, object]:
@@ -458,6 +495,76 @@ def test_cr4_commit_counts_only_a_canonical_signer(
     else:
         assert chain.submissions == [EARNED]
         assert validator._emission_allocation["config_status"] == "recipient_ineligible"
+
+
+@pytest.mark.parametrize(
+    ("signers", "withheld", "swapped", "routed"),
+    [
+        # Only the first value of a two-key page arrives; the second key holds
+        # the recipient's commit.
+        pytest.param(
+            ("another_validator", "recipient"),
+            {1},
+            {},
+            False,
+            id="recipient-commit-value-withheld",
+        ),
+        # Both values arrive, but the recipient's listed commit is answered
+        # by another validator's (epoch 9) under a key the node did not list.
+        pytest.param(
+            ("another_validator", "recipient"),
+            set(),
+            {1: 9},
+            False,
+            id="recipient-commit-under-an-unlisted-key",
+        ),
+        pytest.param(
+            ("another_validator", "another_validator"),
+            set(),
+            {},
+            True,
+            id="complete-multi-key-page",
+        ),
+        pytest.param((), set(), {}, True, id="empty-map"),
+    ],
+)
+def test_a_gated_commit_page_missing_a_value_returns_to_the_legacy_vote(
+    storage: Storage,
+    mock_validator_config: bt.Config,
+    enabled: None,
+    signers: tuple[str, ...],
+    withheld: set[int],
+    swapped: dict[int, int],
+    routed: bool,
+) -> None:
+    chain = TreasuryReplayChain(storage)
+    chain.hotkeys[3] = Keypair.create_from_uri("//OtherValidatorHotkey").ss58_address
+    record_resolved_scores(storage, chain)
+    validator = _start(chain, mock_validator_config)
+    hotkeys = {"another_validator": chain.hotkeys[3], "recipient": chain.hotkeys[5]}
+    pages = PagedStorageMap(
+        [
+            (epoch, [(hotkeys[signer], 950, "0x02", 9)])
+            for epoch, signer in enumerate(signers, 7)
+        ]
+    )
+    pages.values_withheld = withheld
+    pages.values_swapped = {
+        index: (epoch, [(hotkeys["another_validator"], 951, "0x02", 9)])
+        for index, epoch in swapped.items()
+    }
+    chain.commit_map = GatedSubtensor(PagedCommitMap(pages), AdaptiveRpcGate())
+    chain.finalize(chain.update_text(200, 8000))
+
+    validator.set_weights()
+
+    if routed:
+        assert chain.submissions == [ROUTED_8000]
+        assert validator._emission_allocation["config_status"] == "active"
+    else:
+        assert chain.submissions == [EARNED]
+        assert validator._emission_allocation["config_status"] == "recipient_ineligible"
+    assert pages.reads and pages.gated()
 
 
 @pytest.mark.parametrize(

@@ -497,8 +497,14 @@ def _check_window(window: Window, manifest: Manifest) -> WindowReport:
         f"{phase}: duplicate or unregistered voter",
     )
 
+    # Yuma keeps a validator's weight on its own UID only for the subnet
+    # owner, so an owner-validator candidate burns through its own UID. The
+    # owner UID is never the treasury UID, so that weight counts only as burn.
+    owner_burn = row.uid == owner.uid and split[1] > 0
     require(
-        not active or not any(t.uid == row.uid and t.weight for t in row.targets),
+        not active
+        or owner_burn
+        or not any(t.uid == row.uid and t.weight for t in row.targets),
         f"{phase}: active candidate row contains self-weight",
     )
     buckets = _buckets(row.targets, window, registry)

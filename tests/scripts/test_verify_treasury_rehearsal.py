@@ -110,7 +110,7 @@ PHASES: Final = (
 )
 
 
-def _evidence(genesis: str, netuid: int) -> Record:
+def _evidence(genesis: str, netuid: int, candidate_uid: int = 1) -> Record:
     chain: Record = {
         "genesis_hash": genesis,
         "spec_name": "subtensor",
@@ -152,8 +152,8 @@ def _evidence(genesis: str, netuid: int) -> Record:
                 protocol_version_key=2046,
                 chain_identity=genesis,
                 netuid=netuid,
-                validator_uid=1,
-                validator_hotkey=ss58_encode(hotkeys[1][2:], 42),
+                validator_uid=candidate_uid,
+                validator_hotkey=ss58_encode(hotkeys[candidate_uid][2:], 42),
                 targets=tuple(
                     (uid, ss58_encode(hotkeys[uid][2:], 42), w) for uid, w in encoded
                 ),
@@ -179,8 +179,8 @@ def _evidence(genesis: str, netuid: int) -> Record:
             "treasury_uid": 2,
             "applied_split_bps": [*split],
             "candidate_row": {
-                "hotkey": hotkeys[1],
-                "uid": 1,
+                "hotkey": hotkeys[candidate_uid],
+                "uid": candidate_uid,
                 "process_instance": "run-1",
                 "intent_hash": intent,
                 "submission": {
@@ -188,14 +188,14 @@ def _evidence(genesis: str, netuid: int) -> Record:
                     "block": submitted,
                     "extrinsic_index": 1,
                     "extrinsic_hash": _id(submitted + 100),
-                    "hotkey": hotkeys[1],
+                    "hotkey": hotkeys[candidate_uid],
                     "netuid": netuid,
                     "version_key": 2046,
                     "success": True,
                     "reveal": {
                         "block": submitted + 1,
                         "event_index": 2,
-                        "hotkey": hotkeys[1],
+                        "hotkey": hotkeys[candidate_uid],
                         "netuid": netuid,
                     },
                 },
@@ -262,7 +262,7 @@ def _evidence(genesis: str, netuid: int) -> Record:
         ],
         "candidate": {
             "process_instance": "run-1",
-            "hotkey": hotkeys[1],
+            "hotkey": hotkeys[candidate_uid],
             "source_revision": SOURCE,
             "image_digest": IMAGE,
             "content_revision": "cd" * 32,
@@ -590,6 +590,44 @@ def test_rejects_inconsistent_evidence(
     _replace(evidence, path, value)
 
     with pytest.raises(EvidenceError, match=error):
+        verify(_parse(evidence), expected)
+
+
+def test_owner_validator_candidate_burns_through_its_own_uid(
+    expected: Expected,
+) -> None:
+    report = verify(_parse(_evidence(TESTNET_GENESIS_HASH, 504, 0)), expected)
+
+    assert {w.candidate_row.uid for w in report.windows} == {0}
+    # route_8000 and route_permitted weight the candidate's own UID as burn.
+    assert [w.encoded_buckets for w in report.windows] == [
+        (1337, 65535, 0),
+        (1337, 0, 65535),
+        (1638, 14745, 65535),
+        (1638, 14745, 65535),
+        (1337, 65535, 0),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("candidate_uid", "path"),
+    [
+        # route_9800 burns nothing: the owner validator's own UID gets no weight.
+        pytest.param(0, "windows.1.candidate_row.targets.1.uid", id="owner-route-9800"),
+        # Any other candidate's weight on its own UID is self-weight.
+        pytest.param(1, "windows.2.candidate_row.targets.2.uid", id="route-8000"),
+        pytest.param(1, "windows.3.candidate_row.targets.2.uid", id="route-permitted"),
+    ],
+)
+def test_rejects_active_self_weight_except_the_owner_validators_burn(
+    expected: Expected, candidate_uid: int, path: str
+) -> None:
+    evidence = _evidence(TESTNET_GENESIS_HASH, 504, candidate_uid)
+    _replace(evidence, path, candidate_uid)
+
+    with pytest.raises(
+        EvidenceError, match="active candidate row contains self-weight"
+    ):
         verify(_parse(evidence), expected)
 
 
