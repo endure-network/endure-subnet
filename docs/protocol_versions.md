@@ -368,4 +368,5 @@ CURRENT_VERSION_DIGEST=801aba2a071dd0b54ea65bfce88f0a2f12541e78dca513ca8fedecdb2
 SHA-256 yields
 `2d843e3816a9072fd2f1d0199aaaf9f5a1703599788dd1f62e6c666a0f5074ad`.
 The lease does not activate routing or change the chain's weight-version floor.
+The [`v0.1.5` staging soak candidate](releases/v0.1.5.md) uses this lease.
 Follow the [testnet rehearsal](running_on_testnet.md#treasury-routing-rehearsal).

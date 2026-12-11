@@ -1,11 +1,16 @@
 # Changelog
 
-## Unreleased
+## v0.1.5 — treasury routing testnet soak candidate
+
+Package/API version `0.1.5` uses protocol key `2046`. Miners and validators
+upgrade together on staging. See the [release notes and soak criteria](docs/releases/v0.1.5.md).
 
 - Protocol key `2046` adds owner-authorized treasury routing on testnet `504`
-  and mainnet SN30, with legacy voting until the owner activates it.
+  and mainnet SN30, with legacy voting until the owner activates channel `228`.
 - A treasury recipient stays eligible with a permit from outside stake and loses
-  it once it sets or commits weights; its pay auto-stakes to the owner validator.
+  eligibility once it sets or commits weights. The owner tool checks auto-stake custody.
+- Unprovable storage maps or voting history prevent treasury routing.
+- The schema v4 rehearsal verifier checks five finalized windows, including custody credits.
 
 ## v0.1.4 — archive resilience and horizon-maturity blend
 

@@ -17,6 +17,7 @@
 - [Mainnet runbook](running_on_mainnet.md) — production images and serving acknowledgement.
 - [Protocol activation history](protocol_versions.md) — retired assignments and
   the exclusive current candidate lease.
+- [v0.1.5 candidate notes](releases/v0.1.5.md) — key `2046` treasury routing, staging soak and rehearsal criteria.
 - [v0.1.4 notes](releases/v0.1.4.md) — key `2045` archive resilience and horizon-maturity blend, operator upgrade, and soak decision.
 - [v0.1.3 notes](releases/v0.1.3.md) — key `2044` identical-forecast pooling, superseded.
 - [v0.1.2 notes](releases/v0.1.2.md) — key `2043` owner burn rate, superseded.
