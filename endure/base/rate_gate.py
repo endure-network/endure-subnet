@@ -40,12 +40,7 @@ _DEFAULT_OPERATION_TIMEOUT_SECONDS = 90.0
 _MAX_ABANDONED_GENERATIONS = 3
 
 
-@runtime_checkable
-class _FinalizedSubstrate(Protocol):
-    def get_chain_finalised_head(self) -> str: ...
-
-    def get_block_number(self, block_hash: str) -> int: ...
-
+class _PagedSubstrate(Protocol):
     def query_map(
         self,
         *,
@@ -57,6 +52,13 @@ class _FinalizedSubstrate(Protocol):
         max_results: int,
         start_key: str | None,
     ) -> _QueryMapPage: ...
+
+
+@runtime_checkable
+class _FinalizedSubstrate(_PagedSubstrate, Protocol):
+    def get_chain_finalised_head(self) -> str: ...
+
+    def get_block_number(self, block_hash: str) -> int: ...
 
     def get_events(self, block_hash: str) -> list[_EventRecord]: ...
 
@@ -83,6 +85,19 @@ class _QueryMapPage(Protocol):
 
     @property
     def last_key(self) -> str | None: ...
+
+
+class _StorageMapSubtensor(Protocol):
+    """What a paged storage map read needs from an SDK subtensor."""
+
+    @property
+    def substrate(self) -> _PagedSubstrate: ...
+
+    def get_block_hash(self, block: int | None = None) -> str: ...
+
+
+# The pinned block hash, one page's records and the page's cursor.
+_MapPage = tuple[str, tuple[tuple[object, object], ...], str | None]
 
 
 class _NeuronIdentity(Protocol):
@@ -492,6 +507,71 @@ def _retry_after_seconds(error: Exception) -> float | None:
     return min(float(match.group(1)), _MAX_RETRY_AFTER_SECONDS)
 
 
+def read_complete_map(
+    chain: _StorageMapSubtensor,
+    module: str,
+    name: str,
+    params: list[int | str],
+    block: int,
+) -> Iterator[tuple[object, object]]:
+    """Read a storage map at one block, ungated, as GatedSubtensor does.
+
+    The SDK's own iterator ends at the first empty page, even one with a
+    cursor. Tools that must refuse what validators refuse read maps here.
+    """
+    return _complete_map(
+        _map_page_reader(chain, module, name, params, block), f"{module}.{name}"
+    )
+
+
+def _map_page_reader(
+    chain: _StorageMapSubtensor,
+    module: str,
+    name: str,
+    params: list[int | str],
+    block: int | None,
+) -> Callable[[str | None, str | None], _MapPage]:
+    def read_page(block_hash: str | None, start_key: str | None) -> _MapPage:
+        # Every page reads the block hash the first one pinned.
+        pinned = chain.get_block_hash(block) if block_hash is None else block_hash
+        page = chain.substrate.query_map(
+            module=module,
+            storage_function=name,
+            params=params,
+            block_hash=pinned,
+            page_size=_QUERY_MAP_PAGE_SIZE,
+            max_results=_QUERY_MAP_PAGE_SIZE,
+            start_key=start_key,
+        )
+        records = tuple((key, value) for key, value in page.records)
+        return pinned, records, page.last_key
+
+    return read_page
+
+
+def _complete_map(
+    read_page: Callable[[str | None, str | None], _MapPage], label: str
+) -> Iterator[tuple[object, object]]:
+    """Yield a map's records page by page, or raise UnprovableStorageMap."""
+    block_hash: str | None = None
+    start_key: str | None = None
+    for _page in range(_MAX_QUERY_MAP_PAGES):
+        block_hash, records, last_key = read_page(block_hash, start_key)
+        # The SDK sets a page's cursor to its last listed key, so only a page
+        # without a cursor ends the map; a short page may not be the last. A
+        # cursor with no records means the node listed keys but sent no
+        # values: moving past it would skip them.
+        if last_key is not None and not records:
+            raise UnprovableStorageMap(f"{label} page has keys but no values")
+        if last_key is not None and last_key == start_key:
+            raise UnprovableStorageMap(f"{label} cursor did not advance")
+        yield from records
+        if last_key is None:
+            return
+        start_key = last_key
+    raise UnprovableStorageMap(f"{label} has more than {_MAX_QUERY_MAP_PAGES} pages")
+
+
 class GatedSubtensor(bt.Subtensor):
     """Facade that routes SDK and metagraph-initiated calls through one gate."""
 
@@ -653,49 +733,16 @@ class GatedSubtensor(bt.Subtensor):
         *,
         operation_name: str,
     ) -> Iterator[tuple[object, object]]:
-        block_hash: str | None = None
-        start_key: str | None = None
-        for _page in range(_MAX_QUERY_MAP_PAGES):
+        read_page = _map_page_reader(delegate, module, name, params, block)
 
-            def read_page(
-                block_hash: str | None = block_hash, start_key: str | None = start_key
-            ) -> tuple[str, tuple[tuple[object, object], ...], str | None]:
-                # Every page reads the block hash the first one pinned.
-                pinned = (
-                    delegate.get_block_hash(block) if block_hash is None else block_hash
-                )
-                page = delegate.substrate.query_map(
-                    module=module,
-                    storage_function=name,
-                    params=params,
-                    block_hash=pinned,
-                    page_size=_QUERY_MAP_PAGE_SIZE,
-                    max_results=_QUERY_MAP_PAGE_SIZE,
-                    start_key=start_key,
-                )
-                records = tuple((key, value) for key, value in page.records)
-                return pinned, records, page.last_key
-
-            block_hash, records, last_key = self._gate.call(
-                self._priority.get(), read_page, operation_name=operation_name
+        def gated_page(block_hash: str | None, start_key: str | None) -> _MapPage:
+            return self._gate.call(
+                self._priority.get(),
+                lambda: read_page(block_hash, start_key),
+                operation_name=operation_name,
             )
-            # The SDK sets a page's cursor to its last listed key, so only a
-            # page without a cursor ends the map; a short page may not be the
-            # last. A cursor with no records means the node listed keys but
-            # sent no values: moving past it would skip them.
-            if last_key is not None and not records:
-                raise UnprovableStorageMap(
-                    f"{module}.{name} page has keys but no values"
-                )
-            if last_key is not None and last_key == start_key:
-                raise UnprovableStorageMap(f"{module}.{name} cursor did not advance")
-            yield from records
-            if last_key is None:
-                return
-            start_key = last_key
-        raise UnprovableStorageMap(
-            f"{module}.{name} has more than {_MAX_QUERY_MAP_PAGES} pages"
-        )
+
+        return _complete_map(gated_page, f"{module}.{name}")
 
     def timelocked_weight_reveals_between(
         self, *, netuid: int, validator_hotkey: str, start_block: int, end_block: int

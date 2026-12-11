@@ -10,6 +10,7 @@ from unittest.mock import Mock
 import pytest
 from async_substrate_interface import SubstrateInterface
 from async_substrate_interface.errors import StorageFunctionNotFound
+from async_substrate_interface.sync_substrate import QueryMapResult
 from async_substrate_interface.types import Runtime
 from async_substrate_interface.utils.hasher import two_x64_concat, xxh128
 from async_substrate_interface.utils.storage import StorageKey
@@ -29,6 +30,7 @@ from endure.protocol.consensus_policy import (
 )
 from endure.runtime.treasury_config import read_treasury_record
 from scripts.treasury_preview import main
+from tests.base.test_rate_gate import PagedStorageMap
 from tests.scripts.treasury_metadata_v497 import treasury_runtime
 
 OWNER: Final = SN30_OWNER_HOTKEY
@@ -127,6 +129,8 @@ class FinalizedState:
     subtensor: Mapping[str, object] = field(default_factory=subtensor_facts)
     # The update preflight's validator facts, when they differ from ``snapshot``.
     facts: Snapshot | None = None
+    # Storage maps whose node lists keys but sends none of their values.
+    missing_values: tuple[str, ...] = ()
 
 
 def _offline_connection(runtime: Runtime, state: FinalizedState) -> Mock:
@@ -168,17 +172,59 @@ def _offline_connection(runtime: Runtime, state: FinalizedState) -> Mock:
         raw = storage.get(bytes(key.data))
         return key.decode_scale_value(ScaleBytes(raw) if raw is not None else None)
 
+    commits = state.subtensor["TimelockedWeightCommits"]
+    collateral = state.subtensor["MinerCollateral"]
+    assert isinstance(collateral, list)
+    maps = {
+        "TimelockedWeightCommits": PagedStorageMap([(9, commits)] if commits else []),
+        "MinerCollateral": PagedStorageMap(collateral),
+    }
+    for name in state.missing_values:
+        maps[name].values_missing_from_page = 0
+
     def query_map(
+        *,
+        module: str,
+        storage_function: str,
+        params: list[int | str],
+        block_hash: str,
+        page_size: int,
+        max_results: int,
+        start_key: str | None,
+    ) -> QueryMapResult:
+        """One SDK page per call, as validators read maps."""
+        assert module == "SubtensorModule" and block_hash == HEAD
+        assert (
+            params
+            == {
+                "TimelockedWeightCommits": [state.netuid],
+                "MinerCollateral": [state.netuid, RECIPIENT],
+            }[storage_function]
+        )
+        return maps[storage_function].query_map(
+            module=module,
+            storage_function=storage_function,
+            params=params,
+            block_hash=block_hash,
+            page_size=page_size,
+            max_results=max_results,
+            start_key=start_key,
+        )
+
+    def sdk_query_map(
         module: str, name: str, params: list[int | str], block: int
-    ) -> list[tuple[object, object]]:
-        assert module == "SubtensorModule" and block == BLOCK
-        value = state.subtensor[name]
-        if name == "TimelockedWeightCommits":
-            assert params == [state.netuid]
-            return [(9, value)] if value else []
-        assert name == "MinerCollateral" and params == [state.netuid, RECIPIENT]
-        assert isinstance(value, list)
-        return value
+    ) -> QueryMapResult:
+        """``bt.Subtensor.query_map``, which the preview must not page through:
+        its SDK iterator stops at the first empty page, cursor or not."""
+        return substrate.query_map(
+            module=module,
+            storage_function=name,
+            params=params,
+            block_hash=chain.get_block_hash(block),
+            page_size=100,
+            max_results=100,
+            start_key=None,
+        )
 
     def metagraph(netuid: int, *, selected_indices: list[int], block: int) -> Snapshot:
         assert netuid == state.netuid
@@ -197,11 +243,17 @@ def _offline_connection(runtime: Runtime, state: FinalizedState) -> Mock:
 
     codec = OfflineCodec(runtime)
     substrate = Mock(
-        spec_set=["compose_call", "get_chain_finalised_head", "get_block_number"]
+        spec_set=[
+            "compose_call",
+            "get_chain_finalised_head",
+            "get_block_number",
+            "query_map",
+        ]
     )
     substrate.compose_call.side_effect = codec.compose_call
     substrate.get_chain_finalised_head.return_value = HEAD
     substrate.get_block_number.side_effect = {HEAD: BLOCK}.__getitem__
+    substrate.query_map.side_effect = query_map
     chain = Mock(
         spec_set=[
             "substrate",
@@ -223,7 +275,7 @@ def _offline_connection(runtime: Runtime, state: FinalizedState) -> Mock:
     }.__getitem__
     chain.get_metagraph_info.side_effect = metagraph
     chain.query_module.side_effect = query_module
-    chain.query_map.side_effect = query_map
+    chain.query_map.side_effect = sdk_query_map
     chain.get_commitment_metadata.side_effect = legacy
     return Mock(return_value=chain)
 
@@ -947,7 +999,7 @@ def _history_outage(connect: Mock) -> None:
         return read(module, name, params, block)
 
     chain.query_module.side_effect = query_module
-    chain.query_map.side_effect = OSError("history node unreachable")
+    chain.substrate.query_map.side_effect = OSError("history node unreachable")
 
 
 @pytest.mark.parametrize(
@@ -992,7 +1044,79 @@ def test_update_reads_only_the_proposed_recipients_history(
     assert json.loads(capsys.readouterr().out)["payload"] == PROPOSED
     names = [call.args[1] for call in chain.query_module.call_args_list]
     assert names.count("BlockAtRegistration") == 1
-    assert chain.query_map.call_count == 2  # one commit map, one collateral map
+    # One page each of the commit map and the collateral map.
+    assert chain.substrate.query_map.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("storage", "entries", "error"),
+    [
+        pytest.param(
+            "TimelockedWeightCommits",
+            [(RECIPIENT, 101, "0x02", 9)],
+            "set or committed",
+            id="commit-keys-without-values",
+        ),
+        pytest.param(
+            "MinerCollateral",
+            [((30, RECIPIENT, CUSTODY), {"locked": 1})],
+            "MinerCollateral page has keys but no values",
+            id="collateral-keys-without-values",
+        ),
+        pytest.param("TimelockedWeightCommits", [], None, id="empty-commit-map"),
+        pytest.param("MinerCollateral", [], None, id="empty-collateral-map"),
+    ],
+)
+def test_update_refuses_a_recipient_map_it_cannot_read_to_its_end(
+    runtime: Runtime,
+    capsys: pytest.CaptureFixture[str],
+    storage: str,
+    entries: list[object],
+    error: str | None,
+) -> None:
+    # The node withholds every value of the map: listed keys come back as a
+    # page with no records but a cursor, an empty map as a page with neither.
+    state = FinalizedState(
+        subtensor=subtensor_facts(**{storage: entries}), missing_values=(storage,)
+    )
+    connect = _offline_connection(runtime, state)
+
+    code = main([*_args("update"), "--signer-coldkey", COLD], connect=connect)
+
+    captured = capsys.readouterr()
+    compose = connect.return_value.substrate.compose_call
+    if error is None:
+        assert code == 0 and json.loads(captured.out)["payload"] == PROPOSED
+        compose.assert_called_once()
+    else:
+        assert code == 1 and captured.out == "" and error in captured.err
+        compose.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("commits", "voted"),
+    [
+        # Only an unrelated validator's commit, but the node withholds it.
+        pytest.param([(VALIDATOR, 950, "0x02", 9)], True, id="keys-without-values"),
+        pytest.param([], False, id="empty-map"),
+    ],
+)
+def test_read_reports_unreadable_recipient_history_as_a_vote(
+    runtime: Runtime,
+    capsys: pytest.CaptureFixture[str],
+    commits: list[object],
+    voted: bool,
+) -> None:
+    state = FinalizedState(
+        payload=PROPOSED,
+        subtensor=subtensor_facts(TimelockedWeightCommits=commits),
+        missing_values=("TimelockedWeightCommits",),
+    )
+    connect = _offline_connection(runtime, state)
+
+    assert main(_args("read"), connect=connect) == 0
+
+    assert json.loads(capsys.readouterr().out)["recipient_voted"] is voted
 
 
 @pytest.mark.parametrize(

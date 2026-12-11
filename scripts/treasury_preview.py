@@ -6,13 +6,14 @@ import argparse
 import json
 import re
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing
 
 import bittensor as bt
 from async_substrate_interface.errors import SubstrateRequestException
 
-from endure.protocol.chain_evidence import SCALE_DECODE_ERRORS
+from endure.base.rate_gate import read_complete_map
+from endure.protocol.chain_evidence import SCALE_DECODE_ERRORS, UnprovableStorageMap
 from endure.protocol.consensus_policy import (
     LOCAL_CHAIN_HOSTS,
     MAINNET_GENESIS_HASH,
@@ -131,6 +132,25 @@ def _read_details(
     return details
 
 
+class _CompleteMaps:
+    """The chain for treasury reads, with each storage map read to its end.
+
+    The SDK's own iterator would pass over a page of keys without values;
+    validators refuse such a map, so the tool reads maps the same way.
+    """
+
+    def __init__(self, chain: bt.Subtensor) -> None:
+        self.get_block_hash = chain.get_block_hash
+        self.get_metagraph_info = chain.get_metagraph_info
+        self.query_module = chain.query_module
+        self._chain = chain
+
+    def query_map(
+        self, module: str, name: str, params: list[int | str], block: int
+    ) -> Iterator[tuple[object, object]]:
+        return read_complete_map(self._chain, module, name, params, block)
+
+
 def _at_finalized_head(
     chain: bt.Subtensor, args: argparse.Namespace, config: TreasuryConfig | None
 ) -> None:
@@ -148,7 +168,7 @@ def _at_finalized_head(
     # revoke need just the channel and its owner; update checks the proposed
     # recipient itself, so a history outage cannot hold up a revocation.
     record = read_treasury_record(
-        chain,
+        _CompleteMaps(chain),
         args.netuid,
         (block, head),
         include_recipient_voted=args.action == "read",
@@ -333,7 +353,7 @@ def _recipient_preflight(
         raise TreasuryConfigError(
             "the custody coldkey must own only the treasury hotkey on this subnet"
         )
-    if recipient_voted(chain, netuid, uid, destination.hotkey, block):
+    if recipient_voted(_CompleteMaps(chain), netuid, uid, destination.hotkey, block):
         raise TreasuryConfigError(
             "the treasury hotkey has set or committed weights, or the chain "
             "can't show it hasn't; validators never pay such a recipient"
@@ -352,8 +372,8 @@ def _recipient_preflight(
             "collateral lock share must be 0: locked collateral stays on the "
             "treasury hotkey instead of reaching the owner validator"
         )
-    collateral = chain.query_map(
-        "SubtensorModule", "MinerCollateral", [netuid, destination.hotkey], block
+    collateral = read_complete_map(
+        chain, "SubtensorModule", "MinerCollateral", [netuid, destination.hotkey], block
     )
     if any(True for _ in collateral):
         raise TreasuryConfigError("the treasury hotkey has a miner collateral row")
@@ -436,6 +456,7 @@ def main(
         SubstrateRequestException,
         OSError,
         ValueError,
+        UnprovableStorageMap,
         *SCALE_DECODE_ERRORS,
     ) as error:
         print(f"treasury: {safe_error(error)}", file=sys.stderr)
