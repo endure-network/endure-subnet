@@ -10,11 +10,14 @@ so constants cannot drift outside the contract again.
 from pathlib import Path
 
 ACTIVATED_VERSION_REGISTRY_DIGEST = (
-    "e0130b72dbb5a0713805a32e9f2cbaa67aaf3253c99e45e65655d2634c9001e3"
+    "07e4366825c0309672ae3653aa0dfa8a735b26f2cbfbebeec13bd763094cab74"
 )
 ACTIVATED_VERSION_HISTORY_DIGEST = (
-    "5bfeba5b44268d40534f512949808c75ef5744c9cd2986de2e30675a0b9257e2"
+    "548e8bcd146de07d0001ac2d4349a3ddceda5ede288f96a537a976cc1e62e5de"
 )
+
+# The release guard checks this candidate's lease against staging history.
+TREASURY_LEASE_KEY = 2046
 
 WATCHED_PATHS = (
     Path("endure/assessment"),
@@ -25,14 +28,17 @@ WATCHED_PATHS = (
     # Admission, snapshot membership and historical eligibility are semantic,
     # even though their transactions live in the persistence boundary.
     Path("endure/storage/repository.py"),
+    Path("endure/runtime/treasury_config.py"),
+    Path("endure/runtime/treasury_emission.py"),
+    Path("endure/runtime/treasury_release.py"),
 )
 
 # Previous accepted protocol snapshot. When watched paths change, promote the
 # current values into the previous fields, then write the new digest and bump
 # the current version key.
-PREVIOUS_VERSION_KEY = 2044
+PREVIOUS_VERSION_KEY = 2045
 PREVIOUS_VERSION_DIGEST = (
-    "777d3671ffd72c112fd853dc018c7f38449821da16a9d8539f113b07cc35ed47"
+    "933cf2b04ab774e8d8d1a0632790e15bacfd8fe332692fc24d3373eb75473e88"
 )
 
 # Production serving status and CURRENT_VERSION_KEY stay unchanged until R6.
@@ -192,7 +198,15 @@ PREVIOUS_VERSION_DIGEST = (
 # 30d EMA by its maturity and holds back part of each (netuid, output) pair's
 # 5d score until its 30d record matures (blended_score, LONG_HORIZON_HOLD_BACK).
 # EMAs and pooling are unchanged.
-CURRENT_VERSION_KEY = 2045
+# 2046: treasury routing (docs/specs/2026-11-30-treasury-emission-routing.md).
+# Watched policy binds the finalized record to the owner, checks recipient
+# eligibility (it never set or committed weights; a permit alone doesn't
+# disqualify) and public custody, and validates the three-way encoded vote.
+# It reads the channel only on testnet subnet 504 and on mainnet SN30 under the
+# pinned owner hotkey and the mainnet serving stage (treasury_release). No
+# valid active record means legacy allocation, so a deployment alone does not
+# route.
+CURRENT_VERSION_KEY = 2046
 CURRENT_VERSION_DIGEST = (
-    "933cf2b04ab774e8d8d1a0632790e15bacfd8fe332692fc24d3373eb75473e88"
+    "801aba2a071dd0b54ea65bfce88f0a2f12541e78dca513ca8fedecdb28289ea8"
 )
