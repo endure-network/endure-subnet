@@ -1,0 +1,144 @@
+{
+  "apps": [
+    {
+      "always_approve": "staging auto-deploys the testnet validator and miners",
+      "class": "users",
+      "deploys_from": "staging",
+      "name": "endure-testnet-validator"
+    },
+    {
+      "always_approve": "a vX.Y.Z release tag on the commit promoted to main publishes the :prod images mainnet validators run",
+      "class": "users",
+      "deploys_from": "main",
+      "name": "endure-mainnet-validator"
+    }
+  ],
+  "ci_fix": {
+    "max_attempts": 2
+  },
+  "deploy_branches": [
+    "staging",
+    "main"
+  ],
+  "integration_branch": "develop",
+  "local_ci": {
+    "cannot_run": [
+      {
+        "job": "Deploy assembly",
+        "reason": "needs Docker to render the compose files and build and start the validator image; make verify has no Docker step"
+      }
+    ],
+    "command": "make verify"
+  },
+  "owner_types": {
+    "agent_context": [
+      "AGENTS.md",
+      "CLAUDE.md",
+      "*/AGENTS.md",
+      "*/CLAUDE.md",
+      ".claude/*",
+      ".agents/*",
+      ".codex/*",
+      ".cursor/*",
+      ".github/copilot-instructions.md"
+    ],
+    "approval_policy": [
+      ".remotecode/*",
+      ".paseo/*",
+      ".github/workflows/*",
+      ".github/CODEOWNERS",
+      "Makefile",
+      "scripts/quality_gates/*",
+      ".gitleaks.toml",
+      ".jscpd.json",
+      ".pre-commit-config.yaml",
+      "pyproject.toml"
+    ],
+    "business_logic": [
+      "endure/protocol/*",
+      "endure/scoring/*",
+      "endure/aggregation/*",
+      "endure/publication/*",
+      "endure/assessment/*",
+      "endure/live/*",
+      "endure/runtime/*",
+      "endure/utils/config.py",
+      "endure/base/validator.py",
+      "endure/base/miner.py",
+      "endure/base/cr4_schedule.py",
+      "endure/base/rate_gate.py",
+      "neurons/*",
+      "verify/*",
+      "scripts/calibrate_alpha_scoring.py",
+      "scripts/set_burn_rate.py",
+      "docs/specs/*",
+      "docs/protocol_versions.md",
+      "docs/economic-limitations.md"
+    ],
+    "contracts_funds": [
+      "endure/runtime/treasury_*",
+      "endure/scoring/emission_policy.py",
+      "endure/scoring/weights.py",
+      "endure/scoring/weight_processing.py",
+      "endure/protocol/weight_intent.py",
+      "endure/base/neuron.py",
+      "endure/base/validator.py",
+      "scripts/set_burn_rate.py",
+      "scripts/treasury_preview.py",
+      "scripts/verify_treasury_rehearsal.py",
+      "scripts/dev/generate_node_keys.sh",
+      "scripts/dev/seed_chain.sh",
+      "deploy/*",
+      "docker/*",
+      "docker-compose.yml"
+    ]
+  },
+  "required_checks": [
+    "Lint",
+    "Typecheck",
+    "Test",
+    "Migrations",
+    "Quality",
+    "Guardrails",
+    "Deploy assembly"
+  ],
+  "review": {
+    "max_rounds": 2
+  },
+  "schema": 1,
+  "tiers": {
+    "tier0": [
+      "*.md"
+    ],
+    "tier2": [
+      ".github/*",
+      ".remotecode/*",
+      ".paseo/*",
+      "deploy/*",
+      "docker/*",
+      "docker-compose.yml",
+      ".dockerignore",
+      "Makefile",
+      "pyproject.toml",
+      "uv.lock",
+      "package.json",
+      "package-lock.json",
+      ".gitleaks.toml",
+      ".jscpd.json",
+      ".pre-commit-config.yaml",
+      "scripts/quality_gates/*",
+      "alembic.ini",
+      "endure/storage/migrations/*",
+      "endure/protocol/activated_versions.json",
+      "endure/protocol/version_contract.py",
+      "AGENTS.md",
+      "CLAUDE.md",
+      "docs/specs/*",
+      "docs/releases/*",
+      "docs/protocol_versions.md",
+      "docs/running_on_staging.md",
+      "docs/running_on_mainnet.md",
+      "docs/deploy/*"
+    ]
+  }
+}
