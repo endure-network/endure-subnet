@@ -26,6 +26,10 @@
       {
         "job": "Deploy assembly",
         "reason": "needs Docker to render the compose files and build and start the validator image; make verify has no Docker step"
+      },
+      {
+        "job": "Test",
+        "reason": "make verify runs the full test suite without the 92% coverage floor that CI's Test job enforces (make test-ci)"
       }
     ],
     "command": "make verify"
@@ -52,7 +56,13 @@
       ".gitleaks.toml",
       ".jscpd.json",
       ".pre-commit-config.yaml",
-      "pyproject.toml"
+      "pyproject.toml",
+      "SECURITY.md",
+      "MAINTAINERS.md",
+      "docs/releases/*",
+      "docs/running_on_staging.md",
+      "scripts/run_devnet_cycle.py",
+      ".github/workflows/devnet-qualification.yml"
     ],
     "business_logic": [
       "endure/protocol/*",
@@ -73,7 +83,14 @@
       "scripts/set_burn_rate.py",
       "docs/specs/*",
       "docs/protocol_versions.md",
-      "docs/economic-limitations.md"
+      "docs/economic-limitations.md",
+      "endure/storage/*",
+      "endure/base/axon.py",
+      "endure/api/*",
+      "scripts/run_devnet_cycle.py",
+      "scripts/content_revision.py",
+      "scripts/validator_evidence.py",
+      "scripts/validator_evidence_compare.py"
     ],
     "contracts_funds": [
       "endure/runtime/treasury_*",
@@ -90,7 +107,22 @@
       "scripts/dev/seed_chain.sh",
       "deploy/*",
       "docker/*",
-      "docker-compose.yml"
+      "docker-compose.yml",
+      "endure/storage/repository.py",
+      "endure/base/axon.py",
+      "endure/api/app.py",
+      "endure/publication/risk_feed.py",
+      "endure/runtime/live.py",
+      "neurons/validator.py",
+      "neurons/miner.py",
+      "scripts/run_devnet_cycle.py",
+      "SECURITY.md",
+      "docs/running_on_testnet.md",
+      "docs/running_on_mainnet.md",
+      "docs/running_locally.md",
+      "docs/validating.md",
+      "docs/mining.md",
+      "docs/deploy/*"
     ]
   },
   "required_checks": [
@@ -109,6 +141,12 @@
   "tiers": {
     "tier0": [
       "*.md"
+    ],
+    "tier1": [
+      "docs/running_on_testnet.md",
+      "docs/running_locally.md",
+      "docs/validating.md",
+      "docs/mining.md"
     ],
     "tier2": [
       ".github/*",
@@ -138,7 +176,15 @@
       "docs/protocol_versions.md",
       "docs/running_on_staging.md",
       "docs/running_on_mainnet.md",
-      "docs/deploy/*"
+      "docs/deploy/*",
+      "endure/storage/*",
+      "endure/assessment/schemas/*",
+      "endure/utils/config.py",
+      "scripts/dev/seeder-requirements.*",
+      "scripts/run_devnet_cycle.py",
+      "SECURITY.md",
+      "MAINTAINERS.md",
+      "docs/economic-limitations.md"
     ]
   }
 }
