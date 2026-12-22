@@ -27,6 +27,7 @@ from async_substrate_interface.errors import (
     SubstrateRequestException,
 )
 from async_substrate_interface.sync_substrate import SubstrateInterface
+from bittensor.core.settings import TYPE_REGISTRY
 
 from endure.live.sleeping import sleep_decimal
 from endure.protocol.consensus_policy import (
@@ -68,6 +69,11 @@ LIVE_MARKET_DATA_REQUEST_PAUSE_SECONDS: Final = Decimal("0.25")
 LIVE_MARKET_DATA_REQUEST_TIMEOUT_SECONDS: Final = 10.0
 LIVE_MARKET_DATA_TIMEOUT_WORKERS: Final = 1
 LIVE_MARKET_DATA_MAX_ABANDONED_WORKERS: Final = 3
+# The SDK retries a request itself, five times with 60 s waits, on a new
+# connection per retry that it never closes. Each archive client makes one SDK
+# attempt bounded by the request timeout, so a call abandoned on timeout ends
+# about one timeout later and frees its worker; retries happen in this module.
+LIVE_MARKET_DATA_SDK_MAX_RETRIES: Final = 1
 LIVE_MARKET_DATA_RATE_LIMIT_COOLDOWN_SECONDS: Final = 60.0
 # A read that meets the cooldown waits in slices this long, so the caller's
 # deadline is still checked while it waits.
@@ -211,6 +217,18 @@ class ArchiveSubstrateLike(Protocol):
     ) -> dict[str, object]: ...
 
 
+class ReserveSubstrateLike(Protocol):
+    def get_block_hash(self, block_id: int) -> str | None: ...
+
+    def get_block_number(self, block_hash: str | None) -> int: ...
+
+    def runtime_call(
+        self, api: str, method: str, params: list[int], block_hash: str | None
+    ) -> object: ...
+
+    def close(self) -> None: ...
+
+
 class Sleeper(Protocol):
     def __call__(self, seconds: Decimal, /) -> None: ...
 
@@ -246,16 +264,19 @@ class PoolReserves:
 class _ReserveReader:
     """SDK adapter that reads pool reserves with one runtime call.
 
-    ``Subtensor.subnet`` also queries the Alpha price, a second historical
-    runtime call per snapshot whose value is never used.
+    The same reads ``Subtensor.query_runtime_api`` and
+    ``Subtensor.get_current_block`` make. ``Subtensor.subnet`` also queries the
+    Alpha price, a second historical runtime call per snapshot whose value is
+    never used.
     """
 
-    def __init__(self, subtensor: bt.Subtensor) -> None:
-        self._subtensor = subtensor
+    def __init__(self, substrate: ReserveSubstrateLike) -> None:
+        self._substrate = substrate
 
     def subnet(self, netuid: int, block: int | None = None) -> PoolReserves | None:
-        decoded = self._subtensor.query_runtime_api(
-            "SubnetInfoRuntimeApi", "get_dynamic_info", params=[netuid], block=block
+        block_hash = None if block is None else self._substrate.get_block_hash(block)
+        decoded = self._substrate.runtime_call(
+            "SubnetInfoRuntimeApi", "get_dynamic_info", [netuid], block_hash
         )
         if not isinstance(decoded, dict):
             return None
@@ -264,14 +285,57 @@ class _ReserveReader:
         )
 
     def get_current_block(self) -> int:
-        return self._subtensor.get_current_block()
+        return self._substrate.get_block_number(None)
 
     def close(self) -> None:
-        self._subtensor.close()
+        self._substrate.close()
+
+
+class _ClosingSubstrateInterface(SubstrateInterface):
+    """SDK client that closes its connection when its first reads fail.
+
+    The SDK connects in its constructor and then reads the chain and runtime.
+    If those reads fail, the constructor raises and no caller can close the
+    connection; it would stay open until Python's cycle collector runs.
+    """
+
+    def initialize(self) -> None:
+        try:
+            super().initialize()
+        except BaseException:
+            self.close()
+            raise
+
+
+def _archive_substrate(
+    endpoint: str, request_timeout_seconds: float
+) -> SubstrateInterface:
+    return _ClosingSubstrateInterface(
+        url=endpoint,
+        max_retries=LIVE_MARKET_DATA_SDK_MAX_RETRIES,
+        retry_timeout=request_timeout_seconds,
+    )
+
+
+def _reserve_reader(endpoint: str, request_timeout_seconds: float) -> _ReserveReader:
+    # The client bt.Subtensor builds for an endpoint without fallbacks; its type
+    # registry decodes runtime calls that answer raw SCALE bytes. Fallback or
+    # archive endpoints would wrap it in the SDK's retrying client, whose
+    # close() fails before clearing the SDK's shared caches.
+    return _ReserveReader(
+        _ClosingSubstrateInterface(
+            url=endpoint,
+            type_registry=TYPE_REGISTRY,
+            use_remote_preset=True,
+            chain_name="Bittensor",
+            max_retries=LIVE_MARKET_DATA_SDK_MAX_RETRIES,
+            retry_timeout=request_timeout_seconds,
+        )
+    )
 
 
 class BittensorSubnetInfoFetcher:
-    """Thin SDK boundary around ``Subtensor.subnet`` for test injection.
+    """Thin SDK boundary around the archive reads, for test injection.
 
     Single-caller only (validator tick loop or miner push loop): the
     ``_executor``/``_subtensor`` generation swap is unguarded, so add a lock
@@ -308,12 +372,10 @@ class BittensorSubnetInfoFetcher:
             self._make_subtensor = lambda: subtensor
         else:
             self._make_subtensor = subtensor_factory or (
-                lambda: _ReserveReader(
-                    bt.Subtensor(network=endpoint, archive_endpoints=[endpoint])
-                )
+                lambda: _reserve_reader(endpoint, request_timeout_seconds)
             )
         self._make_substrate: Callable[[], ArchiveSubstrateLike] = lambda: (
-            SubstrateInterface(url=endpoint)
+            _archive_substrate(endpoint, request_timeout_seconds)
         )
         # Lazy: connect on first use inside the executor so the connection is
         # built and used on the same worker thread, never eagerly on the main
@@ -489,6 +551,8 @@ class BittensorSubnetInfoFetcher:
             # Python cannot cancel a running RPC. Replace its executor without
             # waiting, but cap still-live abandoned workers before admitting more
             # work so a permanently hung archive cannot grow threads unboundedly.
+            # The SDK attempt bound (LIVE_MARKET_DATA_SDK_MAX_RETRIES) ends an
+            # abandoned call about one timeout later, which frees its slot.
             future.cancel()
             old_executor = self._executor
             if close_result_on_timeout:

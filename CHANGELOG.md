@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Market-data reads make one bounded SDK attempt, so a timed-out read frees its
+  worker about one timeout later; archive clients close without error or leaked memory.
+
 ## v0.1.5 — treasury routing testnet soak candidate
 
 Package/API version `0.1.5` uses protocol key `2046`. Miners and validators
