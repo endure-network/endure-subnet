@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import gc
+import inspect
 import json
 import threading
 import time
 import weakref
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -21,8 +24,9 @@ from async_substrate_interface.errors import (
 )
 from async_substrate_interface.sync_substrate import SubstrateInterface
 from websockets.datastructures import Headers
-from websockets.exceptions import InvalidStatus
+from websockets.exceptions import ConnectionClosed, InvalidStatus
 from websockets.http11 import Response
+from websockets.sync.server import ServerConnection, serve
 
 from endure.live.alpha_market_data import (
     CHAIN_GENESIS_MAX_BACKOFF_SECONDS,
@@ -55,7 +59,10 @@ from endure.scoring.market_data import (
     ResolutionWindow,
     alpha_snapshot_from_reserves,
 )
-from endure.scoring.market_sampling import SNAPSHOT_FETCH_FAILURES
+from endure.scoring.market_sampling import (
+    ARCHIVE_FETCH_FAILURES,
+    SNAPSHOT_FETCH_FAILURES,
+)
 from scripts.record_lending_market_fixtures import _row_from_reserves
 
 TIMESTAMP_NOW_STORAGE_KEY = (
@@ -2021,21 +2028,29 @@ def test_live_provider_waits_out_a_throttle_cooldown_without_spending_attempts()
 
 
 @dataclass(slots=True)
-class FakeSdkSubtensor:
-    queries: list[tuple[str, str, object, int | None]] = field(default_factory=list)
+class FakeReserveSubstrate:
+    runtime_calls: list[tuple[str, str, object, str | None]] = field(
+        default_factory=list
+    )
+    hashed_blocks: list[int] = field(default_factory=list)
 
-    def query_runtime_api(
+    def get_block_hash(self, block_id: int) -> str:
+        self.hashed_blocks.append(block_id)
+        return f"0x{block_id:064x}"
+
+    def get_block_number(self, block_hash: str | None) -> int:
+        assert block_hash is None
+        return 9_999
+
+    def runtime_call(
         self,
-        runtime_api: str,
+        api: str,
         method: str,
         params: object = None,
-        block: int | None = None,
+        block_hash: str | None = None,
     ) -> object:
-        self.queries.append((runtime_api, method, params, block))
+        self.runtime_calls.append((api, method, params, block_hash))
         return {"tao_in": 5_000_000_007, "alpha_in": 1_000_000_000, "subnet_name": []}
-
-    def get_current_block(self) -> int:
-        return 9_999
 
     def close(self) -> None:
         return None
@@ -2046,24 +2061,149 @@ def test_fetcher_reads_pool_reserves_with_one_runtime_call(
 ) -> None:
     # Given: the production factory over an SDK that answers dynamic info and
     # has no other subnet read.
-    sdk = FakeSdkSubtensor()
+    sdk = FakeReserveSubstrate()
     monkeypatch.setattr(
-        "endure.live.alpha_market_data.bt.Subtensor", lambda **_kwargs: sdk
+        "endure.live.alpha_market_data._ClosingSubstrateInterface",
+        lambda **_kwargs: sdk,
     )
     fetcher = BittensorSubnetInfoFetcher(
         "mock://archive", min_request_interval_seconds=0.0
     )
 
-    # When: a historical snapshot is read.
+    # When: a historical snapshot, the head pool and the head block are read.
     reserves = fetcher.subnet(netuid=7, block=4_200)
+    fetcher.subnet(netuid=7)
+    head = fetcher.current_block()
 
-    # Then: one dynamic-info runtime call yields the pool reserves.
+    # Then: one dynamic-info runtime call per read, at the block's hash or at
+    # the head, yields the pool reserves.
     assert (int(reserves.tao_in), int(reserves.alpha_in)) == (
         5_000_000_007,
         1_000_000_000,
     )
-    assert sdk.queries == [("SubnetInfoRuntimeApi", "get_dynamic_info", [7], 4_200)]
+    assert sdk.hashed_blocks == [4_200]
+    assert sdk.runtime_calls == [
+        ("SubnetInfoRuntimeApi", "get_dynamic_info", [7], f"0x{4_200:064x}"),
+        ("SubnetInfoRuntimeApi", "get_dynamic_info", [7], None),
+    ]
+    assert head == 9_999  # noqa: PLR2004
     fetcher.close()
+
+
+def test_reserve_client_is_bittensors_own_with_one_bounded_sdk_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given: bittensor and the fetcher both build their SDK client through a
+    # recorder.
+    built: list[dict[str, object]] = []
+
+    def record(**kwargs: object) -> FakeReserveSubstrate:
+        built.append(kwargs)
+        return FakeReserveSubstrate()
+
+    monkeypatch.setattr("bittensor.core.subtensor.SubstrateInterface", record)
+    monkeypatch.setattr(
+        "endure.live.alpha_market_data._ClosingSubstrateInterface", record
+    )
+    endpoint = "wss://archive.invalid:443"
+    bt.Subtensor(network=endpoint)
+    fetcher = BittensorSubnetInfoFetcher(
+        endpoint, request_timeout_seconds=7.0, min_request_interval_seconds=0.0
+    )
+
+    # When: the fetcher opens its reserve client.
+    fetcher.subnet(netuid=7)
+    fetcher.close()
+
+    # Then: it is the client bittensor builds for an endpoint without
+    # fallbacks, making one SDK attempt bounded by the request timeout.
+    bittensor_client, reserve_client = built
+    ss58_default = inspect.signature(SubstrateInterface).parameters["ss58_format"]
+    assert bittensor_client.pop("ss58_format") == ss58_default.default
+    assert bittensor_client.pop("_mock") is False
+    assert reserve_client == {
+        **bittensor_client,
+        "max_retries": 1,
+        "retry_timeout": 7.0,
+    }
+
+
+@dataclass(slots=True)
+class SilentArchive:
+    """A websocket endpoint that reads every request and never answers."""
+
+    endpoint: str = ""
+    accepted: int = 0
+    connections: set[ServerConnection] = field(default_factory=set)
+    changed: threading.Condition = field(default_factory=threading.Condition)
+
+    def ignore_requests(self, connection: ServerConnection) -> None:
+        with self.changed:
+            self.accepted += 1
+            self.connections.add(connection)
+        try:
+            with suppress(ConnectionClosed):
+                for _request in connection:
+                    pass
+        finally:
+            with self.changed:
+                self.connections.discard(connection)
+                self.changed.notify_all()
+
+    def all_closed_within(self, timeout: float) -> bool:
+        with self.changed:
+            return self.changed.wait_for(lambda: not self.connections, timeout)
+
+
+@contextmanager
+def _silent_archive() -> Iterator[SilentArchive]:
+    # The cycle collector is off, so only an explicit close ends a client's
+    # connection.
+    archive = SilentArchive()
+    gc.disable()
+    try:
+        with serve(archive.ignore_requests, "127.0.0.1", 0) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            host, port = server.socket.getsockname()[:2]
+            archive.endpoint = f"ws://{host}:{port}"
+            try:
+                yield archive
+            finally:
+                for connection in list(archive.connections):
+                    connection.close()
+                server.shutdown()
+                thread.join(timeout=5)
+    finally:
+        gc.enable()
+
+
+def test_timed_out_archive_reads_free_their_workers_and_connections() -> None:
+    # Given: an archive that accepts connections and never answers.
+    with _silent_archive() as archive:
+        fetcher = BittensorSubnetInfoFetcher(
+            archive.endpoint,
+            request_timeout_seconds=0.2,
+            min_request_interval_seconds=0.0,
+        )
+        try:
+            # When: reads through both archive clients fill every worker slot.
+            for netuid in range(LIVE_MARKET_DATA_MAX_ABANDONED_WORKERS - 1):
+                with pytest.raises(ARCHIVE_FETCH_FAILURES):
+                    fetcher.subnet(netuid=netuid)
+            with pytest.raises(ARCHIVE_FETCH_FAILURES):
+                fetcher.genesis_hash()
+
+            # Then: the SDK gives up within about one timeout on its own, so no
+            # worker slot stays held, and every client closes its connection.
+            with fetcher._abandoned_workers_condition:
+                assert fetcher._abandoned_workers_condition.wait_for(
+                    lambda: fetcher._abandoned_workers == 0, timeout=2
+                )
+            assert archive.accepted >= LIVE_MARKET_DATA_MAX_ABANDONED_WORKERS
+            assert archive.all_closed_within(2)
+        finally:
+            fetcher.close()
 
 
 def test_fetcher_voids_connection_for_transport_errors_mentioning_rate_limits() -> None:

@@ -52,17 +52,18 @@ WALLET_ROOT=/absolute/path/to/your-role-wallets
 WALLET_NAME=replace-me
 HOTKEY=replace-me
 EXTERNAL_IP=replace-with-your-public-ip
-# Validators: your own keyed mainnet archive (see running_on_mainnet.md).
-# Miners: any mainnet node, such as wss://lite.chain.opentensor.ai:443.
-MARKET_DATA_ENDPOINT=wss://archive.chain.opentensor.ai:443
 ```
 
 ## Run a validator
 
 Use a registered validator hotkey with the required chain permit and stake.
 The wallet mount is read-only; the named volume retains the validator database.
+Give the validator its own keyed mainnet archive; the public archive throttles
+the historical reads that resolution needs (see
+[the mainnet guide](../running_on_mainnet.md)).
 
 ```bash
+MARKET_DATA_ENDPOINT=replace-with-your-keyed-mainnet-archive
 VALIDATOR_IMAGE=ghcr.io/endure-network/endure-subnet-validator:prod
 docker run -d --name endure-validator --init --restart unless-stopped \
   --stop-timeout 45 --pull always \
@@ -88,8 +89,10 @@ Bittensor; the read API is bound to localhost in this example. See
 
 Use your registered miner hotkey. The named volume retains commit/reveal state
 so the miner can reveal an outstanding commitment after a restart.
+The miner reads only the current chain head, so any mainnet node works.
 
 ```bash
+MARKET_DATA_ENDPOINT=wss://lite.chain.opentensor.ai:443
 MINER_IMAGE=ghcr.io/endure-network/endure-subnet-miner:prod
 docker run -d --name endure-miner --init --restart unless-stopped \
   --stop-timeout 45 --pull always \

@@ -68,9 +68,8 @@ def _run_blocked_archive_startup(tmp_dir: str) -> None:
         genesis=MAINNET_GENESIS_HASH,
     )
 
-    def blocked_subtensor(*, network: str, archive_endpoints: list[str]) -> Never:
-        assert network == _ENDPOINT
-        assert archive_endpoints == [_ENDPOINT]
+    def blocked_reserve_reader(endpoint: str, _request_timeout: float) -> Never:
+        assert endpoint == _ENDPOINT
         worker = threading.current_thread()
         assert worker.name.startswith("alpha-archive-timeout")
         print(f"archive worker entered; daemon={worker.daemon}", flush=True)
@@ -105,7 +104,10 @@ def _run_blocked_archive_startup(tmp_dir: str) -> None:
             "LIVE_MARKET_DATA_ARCHIVE_PROBE_TIMEOUT_SECONDS",
             1.0,
         ),
-        patch("bittensor.Subtensor", side_effect=blocked_subtensor),
+        patch(
+            "endure.live.alpha_market_data._reserve_reader",
+            side_effect=blocked_reserve_reader,
+        ),
         patch("endure.live.alpha_market_data.BittensorSubnetInfoFetcher", make_fetcher),
         patch(
             "endure.live.alpha_market_data.LiveAlphaPriceProviderConfig",
