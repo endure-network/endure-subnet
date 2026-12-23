@@ -89,7 +89,9 @@ Bittensor; the read API is bound to localhost in this example. See
 
 Use your registered miner hotkey. The named volume retains commit/reveal state
 so the miner can reveal an outstanding commitment after a restart.
-The miner reads only the current chain head, so any mainnet node works.
+The reference miner reads only the current chain head, so any mainnet node
+works; a custom miner that reads historical chain state needs a keyed archive
+endpoint instead.
 
 ```bash
 MARKET_DATA_ENDPOINT=wss://lite.chain.opentensor.ai:443
