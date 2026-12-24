@@ -5,23 +5,34 @@ from __future__ import annotations
 import re
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as _FuturesTimeout
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import StrEnum
+from itertools import islice
 from typing import Protocol, TypedDict, runtime_checkable
 
 import bittensor as bt
+from async_substrate_interface.errors import StorageFunctionNotFound
+from async_substrate_interface.types import Runtime
+from async_substrate_interface.utils.decoding import decode_query_map
 
 from endure.base.cr4_schedule import Cr4EpochSchedule, cr4_reveal_deadline_block
+from endure.protocol.chain_evidence import SCALE_DECODE_ERRORS, UnprovableStorageMap
 
 _MIN_ADAPTIVE_RATE = 1.0 / 60.0
 _MAX_RETRY_AFTER_SECONDS = 60.0
 _CR4_REVEAL_EVENT_ATTRIBUTE_COUNT = 2
 _MAX_COMMITMENT_EPOCHS = 100
+# Storage maps are read one gated page at a time. Callers bound their own
+# reads (commitment evidence stops after _MAX_COMMITMENT_EPOCHS + 1 entries);
+# the page ceiling is a backstop for a caller that does not, or for a node
+# that serves short pages.
+_QUERY_MAP_PAGE_SIZE = 100
+_MAX_QUERY_MAP_PAGES = 16
 # Generous per-operation ceiling: a legitimate gated operation fans out to at
 # most tens of paced websocket frames (~2/s), so anything beyond this is a
 # stalled transport, not slow work. Observed in soak 2026-08-30: one hung
@@ -32,22 +43,31 @@ _DEFAULT_OPERATION_TIMEOUT_SECONDS = 90.0
 _MAX_ABANDONED_GENERATIONS = 3
 
 
+class _StorageKey(Protocol):
+    def to_hex(self) -> str | None: ...
+
+
+class _PagedSubstrate(Protocol):
+    def init_runtime(self, block_hash: str | None = None) -> Runtime: ...
+
+    def create_storage_key(
+        self,
+        pallet: str,
+        storage_function: str,
+        params: list[int | str] | None = None,
+        block_hash: str | None = None,
+    ) -> _StorageKey: ...
+
+    def rpc_request(
+        self, method: str, params: list[object] | None
+    ) -> Mapping[str, object]: ...
+
+
 @runtime_checkable
-class _FinalizedSubstrate(Protocol):
+class _FinalizedSubstrate(_PagedSubstrate, Protocol):
     def get_chain_finalised_head(self) -> str: ...
 
     def get_block_number(self, block_hash: str) -> int: ...
-
-    def query_map(
-        self,
-        *,
-        module: str,
-        storage_function: str,
-        params: list[int],
-        block_hash: str,
-        page_size: int,
-        max_results: int,
-    ) -> _TimelockedCommitQuery: ...
 
     def get_events(self, block_hash: str) -> list[_EventRecord]: ...
 
@@ -62,10 +82,35 @@ class _EventRecord(_EventPayload, total=False):
     event: _EventPayload
 
 
-class _TimelockedCommitQuery(Protocol):
-    def __iter__(
-        self,
-    ) -> Iterator[tuple[str, list[tuple[str, int, str, int]]]]: ...
+class _StorageMapSubtensor(Protocol):
+    """What a paged storage map read needs from an SDK subtensor."""
+
+    @property
+    def substrate(self) -> _PagedSubstrate: ...
+
+    def get_block_hash(self, block: int | None = None) -> str: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _MapPage:
+    """One page read at the pinned block hash: a record for each listed key.
+
+    ``cursor`` is the page's last listed key, and None once the node lists
+    no keys after the previous page's cursor.
+    """
+
+    block_hash: str
+    records: tuple[tuple[object, object], ...]
+    cursor: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _MapLayout:
+    """A storage map's key and value types in the runtime at the pinned block."""
+
+    param_types: list[str]
+    key_hashers: list[str]
+    value_type: str
 
 
 class _NeuronIdentity(Protocol):
@@ -456,6 +501,9 @@ class AdaptiveRpcGate:
 
 
 def _is_rate_limited(error: Exception) -> bool:
+    # Decode errors cite SCALE type ids, such as 429, and are never a throttle.
+    if isinstance(error, SCALE_DECODE_ERRORS):
+        return False
     message = " ".join(str(argument) for argument in error.args)
     if "-32029" in message:
         return True
@@ -470,6 +518,175 @@ def _retry_after_seconds(error: Exception) -> float | None:
     if match is None:
         return None
     return min(float(match.group(1)), _MAX_RETRY_AFTER_SECONDS)
+
+
+def read_complete_map(
+    chain: _StorageMapSubtensor,
+    module: str,
+    name: str,
+    params: list[int | str],
+    block: int,
+) -> Iterator[tuple[object, object]]:
+    """Read a storage map at one block, ungated, as GatedSubtensor does.
+
+    The SDK's own iterator ends at the first empty page, even one with a
+    cursor. Tools that must refuse what validators refuse read maps here.
+    """
+    return _complete_map(
+        _map_page_reader(chain, module, name, params, block), f"{module}.{name}"
+    )
+
+
+def _map_page_reader(
+    chain: _StorageMapSubtensor,
+    module: str,
+    name: str,
+    params: list[int | str],
+    block: int | None,
+) -> Callable[[str | None, str | None], _MapPage]:
+    label = f"{module}.{name}"
+
+    def read_page(block_hash: str | None, start_key: str | None) -> _MapPage:
+        # Every page reads the block hash the first one pinned.
+        pinned = chain.get_block_hash(block) if block_hash is None else block_hash
+        substrate = chain.substrate
+        runtime = substrate.init_runtime(block_hash=pinned)
+        layout = _map_layout(runtime, module, name, len(params))
+        prefix = substrate.create_storage_key(module, name, params, pinned).to_hex()
+        if not prefix:
+            raise UnprovableStorageMap(f"{label} has no storage key prefix")
+        listed = _listed_keys(
+            substrate.rpc_request(
+                "state_getKeysPaged",
+                [prefix, _QUERY_MAP_PAGE_SIZE, start_key or prefix, pinned],
+            ),
+            prefix,
+            label,
+        )
+        if not listed:
+            return _MapPage(pinned, (), None)
+        changes = _listed_values(
+            substrate.rpc_request("state_queryStorageAt", [list(listed), pinned]),
+            listed,
+            label,
+        )
+        records = decode_query_map(
+            changes,
+            prefix,
+            runtime,
+            layout.param_types,
+            params,
+            layout.value_type,
+            layout.key_hashers,
+            False,
+        )
+        return _MapPage(
+            pinned, tuple((key, value) for key, value in records), listed[-1]
+        )
+
+    return read_page
+
+
+def _map_layout(runtime: Runtime, module: str, name: str, params: int) -> _MapLayout:
+    """Read the map's layout, refusing it as the SDK's own ``query_map`` does.
+
+    The same checks in the same order raise the same errors, so a runtime
+    whose map changed shape is still reported as an unsupported schema.
+    """
+    pallet = runtime.metadata.get_metadata_pallet(module)
+    if not pallet:
+        raise ValueError(f'Pallet "{module}" not found')
+    storage = pallet.get_storage_function(name)
+    if not storage:
+        raise StorageFunctionNotFound(f'Storage function "{module}.{name}" not found')
+    value_type = storage.get_value_type_string()
+    param_types = storage.get_params_type_string()
+    key_hashers = storage.get_param_hashers()
+    if len(param_types) == 0:
+        raise ValueError("Given storage function is not a map")
+    if params > len(param_types) - 1:
+        raise ValueError(
+            f"Storage function map can accept max {len(param_types) - 1} "
+            f"parameters, {params} given"
+        )
+    return _MapLayout(param_types, key_hashers, value_type)
+
+
+def _listed_keys(
+    response: Mapping[str, object], prefix: str, label: str
+) -> tuple[str, ...]:
+    """The node's listing of one page: distinct raw keys under the map prefix."""
+    keys = response.get("result")
+    if not isinstance(keys, list):
+        raise UnprovableStorageMap(f"{label} page has no readable key listing")
+    listed = tuple(
+        key for key in keys if isinstance(key, str) and key.startswith(prefix)
+    )
+    if len(listed) != len(keys) or len(set(listed)) != len(listed):
+        raise UnprovableStorageMap(f"{label} page has no readable key listing")
+    return listed
+
+
+def _listed_values(
+    response: Mapping[str, object], listed: tuple[str, ...], label: str
+) -> list[tuple[str, str]]:
+    """Return exactly one raw value per listed key, in listing order.
+
+    A value response can leave out a listed key yet keep its count by
+    repeating a key or adding one the node did not list. Decoded records
+    would then cover the page, and the cursor would move past a key no record
+    holds, so raw keys are matched to the listing before anything decodes.
+    """
+    groups = response.get("result")
+    if not isinstance(groups, list):
+        raise UnprovableStorageMap(f"{label} page has no readable values")
+    wanted = set(listed)
+    values: dict[str, str] = {}
+    for group in groups:
+        changes = group.get("changes") if isinstance(group, dict) else None
+        if not isinstance(changes, list):
+            raise UnprovableStorageMap(f"{label} page has no readable values")
+        for change in changes:
+            match change:
+                case [str() as key, _] if key not in wanted:
+                    raise UnprovableStorageMap(
+                        f"{label} page has a value for an unlisted key"
+                    )
+                case [str() as key, _] if key in values:
+                    raise UnprovableStorageMap(
+                        f"{label} page has two values for one listed key"
+                    )
+                case [str() as key, str() as value]:
+                    values[key] = value
+                case [str(), None]:
+                    raise UnprovableStorageMap(
+                        f"{label} page has a listed key without a value"
+                    )
+                case _:
+                    raise UnprovableStorageMap(f"{label} page has no readable values")
+    if len(values) != len(listed):
+        raise UnprovableStorageMap(f"{label} page has a listed key without a value")
+    return [(key, values[key]) for key in listed]
+
+
+def _complete_map(
+    read_page: Callable[[str | None, str | None], _MapPage], label: str
+) -> Iterator[tuple[object, object]]:
+    """Yield a map's records page by page, or raise UnprovableStorageMap."""
+    block_hash: str | None = None
+    start_key: str | None = None
+    for _page in range(_MAX_QUERY_MAP_PAGES):
+        page = read_page(block_hash, start_key)
+        block_hash, records, last_key = page.block_hash, page.records, page.cursor
+        # A page's cursor is its last listed key, so only a page that lists
+        # no keys ends the map; a short page may not be the last.
+        if last_key is not None and last_key == start_key:
+            raise UnprovableStorageMap(f"{label} cursor did not advance")
+        yield from records
+        if last_key is None:
+            return
+        start_key = last_key
+    raise UnprovableStorageMap(f"{label} has more than {_MAX_QUERY_MAP_PAGES} pages")
 
 
 class GatedSubtensor(bt.Subtensor):
@@ -533,15 +750,17 @@ class GatedSubtensor(bt.Subtensor):
         )
 
     def finalized_block(self) -> int:
+        return self.finalized_head()[0]
+
+    def finalized_head(self) -> tuple[int, str]:
         delegate = self._weight_evidence_delegate()
-        return int(
-            self._gate.call(
-                self._priority.get(),
-                lambda: delegate.substrate.get_block_number(
-                    delegate.substrate.get_chain_finalised_head()
-                ),
-                operation_name="finalized_block",
-            )
+
+        def read() -> tuple[int, str]:
+            block_hash = delegate.substrate.get_chain_finalised_head()
+            return int(delegate.substrate.get_block_number(block_hash)), block_hash
+
+        return self._gate.call(
+            self._priority.get(), read, operation_name="finalized_block"
         )
 
     def last_updates_at(self, *, netuid: int, block: int) -> tuple[int, ...]:
@@ -585,28 +804,63 @@ class GatedSubtensor(bt.Subtensor):
     def timelocked_weight_commits_at(
         self, *, netuid: int, block: int
     ) -> tuple[tuple[str, int, str, int], ...]:
-        delegate = self._weight_evidence_delegate()
-        records = tuple(
-            self._gate.call(
-                self._priority.get(),
-                lambda: delegate.substrate.query_map(
-                    module="SubtensorModule",
-                    storage_function="TimelockedWeightCommits",
-                    params=[netuid],
-                    block_hash=delegate.get_block_hash(block),
-                    page_size=_MAX_COMMITMENT_EPOCHS,
-                    max_results=_MAX_COMMITMENT_EPOCHS + 1,
-                ),
-                operation_name="timelocked_weight_commits_at",
-            )
+        entries = self._map_entries(
+            self._weight_evidence_delegate(),
+            "SubtensorModule",
+            "TimelockedWeightCommits",
+            [netuid],
+            block,
+            operation_name="timelocked_weight_commits_at",
         )
+        records = tuple(islice(entries, _MAX_COMMITMENT_EPOCHS + 1))
         if len(records) > _MAX_COMMITMENT_EPOCHS:
             raise WeightEvidenceLimitExceeded("commitment evidence limit reached")
-        return tuple(
-            (str(hotkey), int(commit_block), str(commitment), int(reveal_round))
-            for _epoch, commits in records
-            for hotkey, commit_block, commitment, reveal_round in commits
+        return _timelocked_commits(records)
+
+    def query_map(
+        self,
+        module: str,
+        name: str,
+        params: list[int | str] | None = None,
+        block: int | None = None,
+    ) -> Iterator[tuple[object, object]]:
+        """Read a storage map at one block, one gated operation per page.
+
+        Pages are fetched as the caller iterates, so a caller that stops
+        early (or bounds its read) spends no further RPCs. A page whose
+        values are not exactly one for each key the node lists, a cursor that
+        stops advancing, or a map past the page backstop raises
+        UnprovableStorageMap.
+        """
+        return self._map_entries(
+            self._weight_evidence_delegate(),
+            module,
+            name,
+            params or [],
+            block,
+            operation_name="query_map",
         )
+
+    def _map_entries(
+        self,
+        delegate: _WeightEvidenceSubtensor,
+        module: str,
+        name: str,
+        params: list[int | str],
+        block: int | None,
+        *,
+        operation_name: str,
+    ) -> Iterator[tuple[object, object]]:
+        read_page = _map_page_reader(delegate, module, name, params, block)
+
+        def gated_page(block_hash: str | None, start_key: str | None) -> _MapPage:
+            return self._gate.call(
+                self._priority.get(),
+                lambda: read_page(block_hash, start_key),
+                operation_name=operation_name,
+            )
+
+        return _complete_map(gated_page, f"{module}.{name}")
 
     def timelocked_weight_reveals_between(
         self, *, netuid: int, validator_hotkey: str, start_block: int, end_block: int
@@ -699,10 +953,13 @@ class GatedSubtensor(bt.Subtensor):
             "get_block_hash",
             "commit_reveal_enabled",
             "finalized_block",
+            "finalized_head",
             "last_updates_at",
             "weights_at",
             "hotkeys_at",
             "timelocked_weight_commits_at",
+            "query_map",
+            "_map_entries",
             "timelocked_weight_reveals_between",
             "cr4_reveal_deadline_at",
             "_weight_evidence_delegate",
@@ -726,6 +983,24 @@ class GatedSubtensor(bt.Subtensor):
             )
 
         return invoke
+
+
+def _timelocked_commits(
+    records: Iterable[tuple[object, object]],
+) -> tuple[tuple[str, int, str, int], ...]:
+    commits: list[tuple[str, int, str, int]] = []
+    for _epoch, queue in records:
+        if not isinstance(queue, (list, tuple)):
+            raise TypeError("TimelockedWeightCommits must hold a commit queue")
+        for entry in queue:
+            match entry:
+                case [hotkey, int(commit_block), commitment, int(reveal_round)]:
+                    commits.append(
+                        (str(hotkey), commit_block, str(commitment), reveal_round)
+                    )
+                case _:
+                    raise TypeError("malformed TimelockedWeightCommits entry")
+    return tuple(commits)
 
 
 # Conservative default for a provider credential SHARED by several processes

@@ -42,6 +42,7 @@ from endure.assessment.schemas.subnet_alpha_risk import RISK_HORIZONS
 from endure.protocol.version_contract import CURRENT_VERSION_KEY
 from endure.publication.risk_feed import Signer, build_signed_risk_feed
 from endure.runtime.identity import runtime_identity
+from endure.runtime.treasury_emission import TreasuryAllocationReport
 from endure.scoring.context import TR_CONTEXT
 from endure.scoring.policy import DEFAULT_PAYOUT_HALF_LIFE_ROUNDS
 from endure.scoring.weights import Payout, blended_score, normalize_weights
@@ -126,6 +127,7 @@ class RuntimeHealth(TypedDict):
     emission_blocked_reason: NotRequired[str | None]
     emission_expected: NotRequired[bool]
     emission_burn_bps: NotRequired[int | None]
+    emission_allocation: NotRequired[TreasuryAllocationReport]
     emission_next_eligible_block: NotRequired[int | None]
     emission_expected_seconds: NotRequired[float | None]
     emission_deadline_in_seconds: NotRequired[float | None]

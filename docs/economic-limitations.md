@@ -33,7 +33,8 @@ least two independently operated validators, and one complete 30-day
 resolution cycle remain qualification requirements. For the initial `v0.1.0`
 image publication, the owner accepted the documented limitations on
 2026-09-20 while staging continues; see the [release decision](releases/v0.1.0.md).
-They remain accepted and disclosed for each later release.
+These limitations also apply to mainnet `v0.1.4` and the
+[key-2046 testnet soak candidate](releases/v0.1.5.md).
 This acceptance does not establish that these requirements have been met.
 No consumer should interpret testnet emissions as evidence that modeling
 costs are economically rewarded at production scale.

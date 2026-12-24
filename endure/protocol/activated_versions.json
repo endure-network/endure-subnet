@@ -282,14 +282,20 @@
       "evidence_sha256": "4c128a8ffdd56ea0512585749fc23e7efb54e2eb1992a499a12d5cec0d0d32da",
       "key": 2044,
       "record_id": "activation-0047"
+    },
+    {
+      "digest": "933cf2b04ab774e8d8d1a0632790e15bacfd8fe332692fc24d3373eb75473e88",
+      "evidence_sha256": "e984bb934dce32292e386d7608f7584f6c254699ac232f0e9b2c28f06d8e8b67",
+      "key": 2045,
+      "record_id": "activation-0048"
     }
   ],
   "current_lease": {
-    "authority_sha256": "e8cdf9e89de9b68d1b8bda9686dd1d2fc989af0307136b98a7968f5c71b32be3",
-    "digest": "933cf2b04ab774e8d8d1a0632790e15bacfd8fe332692fc24d3373eb75473e88",
-    "holder": "feat/horizon-maturity-blend",
-    "key": 2045
+    "authority_sha256": "2d843e3816a9072fd2f1d0199aaaf9f5a1703599788dd1f62e6c666a0f5074ad",
+    "digest": "801aba2a071dd0b54ea65bfce88f0a2f12541e78dca513ca8fedecdb28289ea8",
+    "holder": "fix/sn30-treasury-flagship-review",
+    "key": 2046
   },
-  "previous_activation_id": "activation-0047",
+  "previous_activation_id": "activation-0048",
   "schema_version": 1
 }

@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import ast
 import copy
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
+from itertools import islice
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import bittensor as bt
 import pytest
 
+from endure.base import rate_gate
 from endure.base.rate_gate import (
     AdaptiveRpcGate,
     ChainRpcRestartRequired,
@@ -20,8 +24,10 @@ from endure.base.rate_gate import (
     RpcLimiterInstallError,
     RpcMessageLimiter,
     RpcPriority,
+    WeightEvidenceLimitExceeded,
     install_rpc_message_limiter,
 )
+from endure.protocol.chain_evidence import UnprovableStorageMap
 
 
 @dataclass
@@ -363,7 +369,184 @@ class TestAdaptiveRpcGate:
         assert clock.sleeps == [pytest.approx(0.9)]
 
 
-class _Substrate:
+class LiteralRuntime:
+    """A runtime whose storage maps hold Python literals.
+
+    A map takes ``params(name)`` leading keys and is iterated over one more.
+    A raw key carries an eight-byte hash before the encoded key, as
+    ``Twox64Concat`` does; keys and values encode as their ``repr``, which
+    the codec reads back with ``ast.literal_eval``. Each decode records how
+    many blobs it read.
+    """
+
+    implements_scaleinfo = True
+
+    def __init__(self, params: Callable[[str], int]) -> None:
+        self.decoded: list[int] = []
+
+        def storage_function(name: str) -> SimpleNamespace:
+            count = params(name)
+            return SimpleNamespace(
+                get_value_type_string=lambda: "Value",
+                get_params_type_string=lambda: ["Param"] * count + ["Key"],
+                get_param_hashers=lambda: ["Twox64Concat"] * (count + 1),
+            )
+
+        pallet = SimpleNamespace(get_storage_function=storage_function)
+        self.metadata = SimpleNamespace(get_metadata_pallet=lambda _module: pallet)
+        self.runtime_config = SimpleNamespace(batch_decode=self._decode)
+
+    def _decode(self, _types: list[str], blobs: list[bytes]) -> list[object]:
+        self.decoded.append(len(blobs))
+        return [ast.literal_eval(blob.decode()) for blob in blobs]
+
+
+def literal_key(prefix: str, index: int, key: object) -> str:
+    """The raw key of entry ``index``; raw keys sort in entry order."""
+    return f"{prefix}{index:016x}{repr(key).encode().hex()}"
+
+
+def literal_value(value: object) -> str:
+    return f"0x{repr(value).encode().hex()}"
+
+
+class PagedStorageMap:
+    """Serve one storage map over the node RPCs a paged read makes.
+
+    The node lists entry ``n`` under ``literal_key(prefix, n, key)``, after
+    the start key and up to the page size, and answers a storage query with
+    each listed key's ``literal_value``; ``runtime`` decodes both. Each key
+    listing records its thread and the entry it starts after: None for the
+    first page, "99" for the page after entry 99.
+    """
+
+    def __init__(
+        self, entries: list[tuple[object, object]], *, params: int = 1
+    ) -> None:
+        self.entries = entries
+        self.params = params
+        self.runtime = LiteralRuntime(lambda _name: self.params)
+        self.reads: list[tuple[str, str | None]] = []
+        # Thread of each storage query for a page's values, and the block
+        # hash of every listing and storage query.
+        self.value_reads: list[str] = []
+        self.block_hashes: set[str] = set()
+        self.queries: set[tuple[str, str, tuple[int | str, ...], str]] = set()
+        self.before_page: Callable[[int], None] | None = None
+        # A node may list fewer keys than asked for. A broken one may list
+        # the start key again as a page's last key, or, from some page on,
+        # list keys but send none of their values; it may leave out the
+        # values of some listed entries, or answer one with another entry
+        # under a key it did not list.
+        self.served_per_page: int | None = None
+        self.stall_cursor = False
+        self.values_missing_from_page: int | None = None
+        self.values_withheld: set[int] = set()
+        self.values_swapped: dict[int, tuple[object, object]] = {}
+        # Rewrites the raw key listing, or the raw [key, value] changes, a
+        # node sends for the page that starts at the given entry offset.
+        self.rewrite_listing: Callable[[int, list[str]], object] | None = None
+        self.rewrite_changes: Callable[[int, list[list[str | None]]], object] | None = (
+            None
+        )
+        self._prefix = ""
+
+    def init_runtime(
+        self, block_hash: str | None = None, block_id: int | None = None
+    ) -> LiteralRuntime:
+        assert block_hash is not None and block_id is None
+        return self.runtime
+
+    def create_storage_key(
+        self,
+        pallet: str,
+        storage_function: str,
+        params: list[int | str] | None = None,
+        block_hash: str | None = None,
+    ) -> SimpleNamespace:
+        assert block_hash is not None
+        self.queries.add((pallet, storage_function, tuple(params or ()), block_hash))
+        prefix = f"0x{pallet}.{storage_function}"
+        return SimpleNamespace(to_hex=lambda: prefix)
+
+    def _index(self, key: str) -> int:
+        return int(key[len(self._prefix) : len(self._prefix) + 16], 16)
+
+    def rpc_request(
+        self, method: str, params: list[object] | None
+    ) -> dict[str, object]:
+        assert params is not None
+        if method == "state_getKeysPaged":
+            prefix, count, start_key, block_hash = params
+            assert isinstance(prefix, str) and prefix.startswith("0x")
+            assert isinstance(count, int) and isinstance(start_key, str)
+            assert isinstance(block_hash, str)
+            return self._list_keys(prefix, count, start_key, block_hash)
+        assert method == "state_queryStorageAt"
+        keys, block_hash = params
+        assert isinstance(keys, list) and isinstance(block_hash, str)
+        return self._query_storage([str(key) for key in keys], block_hash)
+
+    def _list_keys(
+        self, prefix: str, count: int, start_key: str, block_hash: str
+    ) -> dict[str, object]:
+        self._prefix = prefix
+        self.block_hashes.add(block_hash)
+        first = start_key == prefix
+        offset = 0 if first else self._index(start_key) + 1
+        page_number = len(self.reads)
+        self.reads.append(
+            (threading.current_thread().name, None if first else str(offset - 1))
+        )
+        if self.before_page is not None:
+            self.before_page(page_number)
+        served = min(count, self.served_per_page or count)
+        listed = [
+            literal_key(prefix, index, self.entries[index][0])
+            for index in range(offset, min(offset + served, len(self.entries)))
+        ]
+        if self.stall_cursor and not first and listed:
+            listed[-1] = start_key
+        rewrite = self.rewrite_listing
+        return {"result": listed if rewrite is None else rewrite(offset, listed)}
+
+    def _query_storage(self, keys: list[str], block_hash: str) -> dict[str, object]:
+        self.value_reads.append(threading.current_thread().name)
+        self.block_hashes.add(block_hash)
+        changes: list[list[str | None]] = []
+        for key in keys:
+            index = self._index(key)
+            if index in self.values_withheld:
+                continue
+            if index in self.values_swapped:
+                swapped_key, value = self.values_swapped[index]
+                key = literal_key(self._prefix, index, swapped_key)
+            else:
+                value = self.entries[index][1]
+            changes.append([key, literal_value(value)])
+        missing = self.values_missing_from_page
+        if missing is not None and len(self.reads) - 1 >= missing:
+            changes = []
+        rewrite = self.rewrite_changes
+        offset = self._index(keys[0]) if keys else 0
+        answer = changes if rewrite is None else rewrite(offset, changes)
+        return {"result": [{"block": block_hash, "changes": answer}]}
+
+    def gated(self) -> bool:
+        """Every key listing and storage query ran on the gate's worker."""
+        threads = [name for name, _start in self.reads] + self.value_reads
+        return all(name.startswith("chain-rpc-generation") for name in threads)
+
+
+class _Substrate(PagedStorageMap):
+    def __init__(self) -> None:
+        super().__init__(
+            [
+                ("epoch-1", [("validator", 81, "0x" + ("ab" * 311), 42)]),
+                ("epoch-2", [("validator", 89, "beef", 43)]),
+            ]
+        )
+
     def get_chain_finalised_head(self) -> str:
         return "finalized-hash"
 
@@ -383,31 +566,6 @@ class _Substrate:
                 }
             }
         ]
-
-    def query_map(
-        self,
-        *,
-        module: str,
-        storage_function: str,
-        params: list[int],
-        block_hash: str,
-        page_size: int,
-        max_results: int,
-    ) -> MagicMock:
-        assert module == "SubtensorModule"
-        assert storage_function == "TimelockedWeightCommits"
-        assert params == [1]
-        assert block_hash == "hash-90"
-        assert page_size == 100
-        assert max_results == 101
-        result = MagicMock()
-        result.__iter__.return_value = iter(
-            [
-                ("epoch-1", [("validator", 81, "0x" + ("ab" * 311), 42)]),
-                ("epoch-2", [("validator", 89, "beef", 43)]),
-            ]
-        )
-        return result
 
 
 class _Delegate(bt.Subtensor):
@@ -551,6 +709,7 @@ def test_gated_subtensor_reads_finalized_weight_evidence() -> None:
     assert subtensor.get_block_hash(0) == "hash-0"
     assert subtensor.commit_reveal_enabled(netuid=1) is True
     assert subtensor.finalized_block() == 90
+    assert subtensor.finalized_head() == (90, "finalized-hash")
     assert subtensor.last_updates_at(netuid=1, block=90) == (80,)
     assert subtensor.weights_at(netuid=1, block=90) == ((0, ((4, 65535),)),)
     assert subtensor.hotkeys_at(netuid=1, block=90) == (
@@ -604,32 +763,330 @@ def test_gated_subtensor_caches_only_a_successful_genesis_read() -> None:
     assert reads == [0, 0, 0, 90, 90]
 
 
-def test_gated_subtensor_rejects_truncated_commitment_evidence(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    delegate = _Delegate()
-    result = MagicMock()
-    result.__iter__.return_value = iter(
-        [(f"epoch-{epoch}", []) for epoch in range(101)]
+def _virtual_gate(*, operation_timeout_seconds: float = 90) -> AdaptiveRpcGate:
+    """A gate whose pacing advances a virtual clock instead of sleeping."""
+    clock = _Clock()
+    return AdaptiveRpcGate(
+        clock=clock,
+        sleeper=clock.sleep,
+        operation_timeout_seconds=operation_timeout_seconds,
     )
-    monkeypatch.setattr(delegate.substrate, "query_map", MagicMock(return_value=result))
-    subtensor = GatedSubtensor(delegate, AdaptiveRpcGate())
 
-    with pytest.raises(RuntimeError, match="commitment evidence limit"):
+
+def test_gated_subtensor_rejects_truncated_commitment_evidence() -> None:
+    delegate = _Delegate()
+    delegate.substrate.entries = [(f"epoch-{epoch}", []) for epoch in range(101)]
+    subtensor = GatedSubtensor(delegate, _virtual_gate())
+
+    with pytest.raises(WeightEvidenceLimitExceeded, match="commitment evidence"):
         subtensor.timelocked_weight_commits_at(netuid=1, block=90)
 
+    assert [start for _name, start in delegate.substrate.reads] == [None, "99"]
+    assert delegate.substrate.gated()
 
-def test_gated_subtensor_accepts_complete_100_epoch_commitment_evidence(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+
+def test_gated_subtensor_accepts_complete_100_epoch_commitment_evidence() -> None:
     delegate = _Delegate()
-    result = MagicMock()
-    records = [(f"epoch-{epoch}", []) for epoch in range(100)]
-    result.__iter__.return_value = iter(records)
-    monkeypatch.setattr(delegate.substrate, "query_map", MagicMock(return_value=result))
-    subtensor = GatedSubtensor(delegate, AdaptiveRpcGate())
+    delegate.substrate.entries = [(f"epoch-{epoch}", []) for epoch in range(100)]
+    subtensor = GatedSubtensor(delegate, _virtual_gate())
 
     assert subtensor.timelocked_weight_commits_at(netuid=1, block=90) == ()
+    # A full page needs one more (gated) read to show it was the last.
+    assert [start for _name, start in delegate.substrate.reads] == [None, "99"]
+    assert delegate.substrate.gated()
+
+
+@pytest.mark.parametrize(
+    ("entries", "served", "starts"),
+    [
+        pytest.param(0, None, [None], id="empty"),
+        # Only an empty page or a missing cursor ends the map.
+        pytest.param(1, None, [None, "0"], id="short-first-page"),
+        pytest.param(4, None, [None, "1", "3"], id="full-pages"),
+        pytest.param(5, None, [None, "1", "3", "4"], id="short-last-page"),
+        pytest.param(3, 1, [None, "0", "1", "2"], id="short-nonterminal-pages"),
+    ],
+)
+def test_gated_query_map_reads_every_page_on_the_gate_worker(
+    monkeypatch: pytest.MonkeyPatch,
+    entries: int,
+    served: int | None,
+    starts: list[str | None],
+) -> None:
+    monkeypatch.setattr(rate_gate, "_QUERY_MAP_PAGE_SIZE", 2)
+    delegate = _Delegate()
+    delegate.substrate.entries = [(f"key-{n}", n) for n in range(entries)]
+    delegate.substrate.served_per_page = served
+    subtensor = GatedSubtensor(delegate, _virtual_gate())
+
+    records = list(subtensor.query_map("Module", "Map", [7], 90))
+
+    assert records == delegate.substrate.entries
+    assert [start for _name, start in delegate.substrate.reads] == starts
+    # Each page that lists keys reads their values in one storage query,
+    # and every listing and query reads the pinned block hash.
+    assert len(delegate.substrate.value_reads) == len(starts) - 1
+    assert delegate.substrate.block_hashes == {"hash-90"}
+    assert delegate.substrate.queries == {("Module", "Map", (7,), "hash-90")}
+    assert delegate.substrate.gated()
+
+
+def test_gated_query_map_reads_only_the_pages_a_caller_consumes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(rate_gate, "_QUERY_MAP_PAGE_SIZE", 2)
+    delegate = _Delegate()
+    delegate.substrate.entries = [(f"key-{n}", n) for n in range(5)]
+    subtensor = GatedSubtensor(delegate, _virtual_gate())
+
+    assert subtensor.query_map("Module", "Map", [7], 90) is not None
+    assert delegate.substrate.reads == []
+    assert len(list(islice(subtensor.query_map("Module", "Map", [7], 90), 2))) == 2
+    assert len(delegate.substrate.reads) == 1
+    assert delegate.substrate.gated()
+
+
+@pytest.mark.parametrize("failure", ["throttled", "stalled"])
+def test_gated_query_map_later_page_failure_surfaces_the_gate_signal(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    monkeypatch.setattr(rate_gate, "_QUERY_MAP_PAGE_SIZE", 2)
+    delegate = _Delegate()
+    delegate.substrate.entries = [(f"key-{n}", n) for n in range(5)]
+    release = threading.Event()
+
+    def second_page_fails(page: int) -> None:
+        if page == 1 and failure == "throttled":
+            raise RuntimeError("HTTP 429 Too Many Requests")
+        if page == 1:
+            release.wait(timeout=10)
+
+    delegate.substrate.before_page = second_page_fails
+    subtensor = GatedSubtensor(delegate, _virtual_gate(operation_timeout_seconds=1))
+    seen: list[tuple[object, object]] = []
+
+    try:
+        with pytest.raises(RateLimited if failure == "throttled" else ChainRpcStalled):
+            seen.extend(subtensor.query_map("Module", "Map", [7], 90))
+    finally:
+        release.set()
+
+    assert seen == delegate.substrate.entries[:2]
+    assert len(delegate.substrate.reads) == 2
+    assert delegate.substrate.gated()
+
+
+@pytest.mark.parametrize(
+    ("page_size", "stall", "missing_from", "error"),
+    [
+        pytest.param(
+            1, False, None, "Module.Map has more than 2 pages", id="page-backstop"
+        ),
+        pytest.param(
+            2, True, None, "Module.Map cursor did not advance", id="stalled-cursor"
+        ),
+        pytest.param(
+            2,
+            False,
+            1,
+            "Module.Map page has a listed key without a value",
+            id="missing-values",
+        ),
+    ],
+)
+def test_gated_query_map_refuses_a_map_it_cannot_read_to_its_end(
+    monkeypatch: pytest.MonkeyPatch,
+    page_size: int,
+    stall: bool,
+    missing_from: int | None,
+    error: str,
+) -> None:
+    monkeypatch.setattr(rate_gate, "_QUERY_MAP_PAGE_SIZE", page_size)
+    monkeypatch.setattr(rate_gate, "_MAX_QUERY_MAP_PAGES", 2)
+    delegate = _Delegate()
+    delegate.substrate.entries = [(f"key-{n}", n) for n in range(5)]
+    delegate.substrate.stall_cursor = stall
+    delegate.substrate.values_missing_from_page = missing_from
+    subtensor = GatedSubtensor(delegate, _virtual_gate())
+    seen: list[tuple[object, object]] = []
+
+    with pytest.raises(UnprovableStorageMap, match=error):
+        seen.extend(subtensor.query_map("Module", "Map", [7], 90))
+
+    # The refused page's records are never returned.
+    assert seen == delegate.substrate.entries[:2]
+    assert len(delegate.substrate.reads) == 2
+    assert delegate.substrate.gated()
+
+
+def _repeat_first_value(offset: int, changes: list[list[str | None]]) -> object:
+    return [changes[0]] * len(changes) if offset == 2 else changes
+
+
+def _null_second_value(offset: int, changes: list[list[str | None]]) -> object:
+    return [changes[0], [changes[1][0], None]] if offset == 2 else changes
+
+
+def _unreadable_values(offset: int, changes: list[list[str | None]]) -> object:
+    return [[changes[0][0]], changes[1]] if offset == 2 else changes
+
+
+def _unreadable_listing(offset: int, keys: list[str]) -> object:
+    return [*keys[:1], 3] if offset == 2 else keys
+
+
+def _listing_repeats_a_key(offset: int, keys: list[str]) -> object:
+    return [keys[0]] * len(keys) if offset == 2 else keys
+
+
+def _listing_outside_the_map(offset: int, keys: list[str]) -> object:
+    return (
+        [keys[0], "0xOther.Map" + keys[1][len("0xModule.Map") :]]
+        if offset == 2
+        else keys
+    )
+
+
+@pytest.mark.parametrize(
+    ("withheld", "swapped", "rewrite_changes", "rewrite_listing", "error"),
+    [
+        pytest.param(
+            {3},
+            {},
+            None,
+            None,
+            "page has a listed key without a value",
+            id="second-withheld",
+        ),
+        pytest.param(
+            {2},
+            {},
+            None,
+            None,
+            "page has a listed key without a value",
+            id="first-withheld",
+        ),
+        # As many values as listed keys, one under a key the node did not list.
+        pytest.param(
+            set(),
+            {3: ("key-x", 3)},
+            None,
+            None,
+            "page has a value for an unlisted key",
+            id="unlisted-key-for-a-listed-one",
+        ),
+        pytest.param(
+            set(),
+            {},
+            _repeat_first_value,
+            None,
+            "page has two values for one listed key",
+            id="value-repeated",
+        ),
+        pytest.param(
+            set(),
+            {},
+            _null_second_value,
+            None,
+            "page has a listed key without a value",
+            id="null-value",
+        ),
+        pytest.param(
+            set(),
+            {},
+            _unreadable_values,
+            None,
+            "page has no readable values",
+            id="values-unreadable",
+        ),
+        pytest.param(
+            set(),
+            {},
+            None,
+            _unreadable_listing,
+            "page has no readable key listing",
+            id="listing-unreadable",
+        ),
+        pytest.param(
+            set(),
+            {},
+            None,
+            _listing_repeats_a_key,
+            "page has no readable key listing",
+            id="listing-repeats-a-key",
+        ),
+        pytest.param(
+            set(),
+            {},
+            None,
+            _listing_outside_the_map,
+            "page has no readable key listing",
+            id="listing-outside-the-map",
+        ),
+    ],
+)
+def test_gated_query_map_refuses_a_page_unless_its_values_match_its_listing(
+    monkeypatch: pytest.MonkeyPatch,
+    withheld: set[int],
+    swapped: dict[int, tuple[object, object]],
+    rewrite_changes: Callable[[int, list[list[str | None]]], object] | None,
+    rewrite_listing: Callable[[int, list[str]], object] | None,
+    error: str,
+) -> None:
+    monkeypatch.setattr(rate_gate, "_QUERY_MAP_PAGE_SIZE", 2)
+    delegate = _Delegate()
+    substrate = delegate.substrate
+    substrate.entries = [(f"key-{n}", n) for n in range(5)]
+    substrate.values_withheld = withheld
+    substrate.values_swapped = swapped
+    substrate.rewrite_changes = rewrite_changes
+    substrate.rewrite_listing = rewrite_listing
+    subtensor = GatedSubtensor(delegate, _virtual_gate())
+    seen: list[tuple[object, object]] = []
+
+    with pytest.raises(UnprovableStorageMap, match=f"Module.Map {error}"):
+        seen.extend(subtensor.query_map("Module", "Map", [7], 90))
+
+    # Only the first page decodes; the refused page's raw values never do.
+    assert seen == substrate.entries[:2]
+    assert substrate.runtime.decoded == [4]
+    assert [start for _name, start in substrate.reads] == [None, "1"]
+    assert substrate.gated()
+
+
+@pytest.mark.parametrize(
+    ("swapped", "error"),
+    [
+        pytest.param({}, None, id="complete-page"),
+        pytest.param(
+            {1: ("key-x", 1)},
+            "page has a value for an unlisted key",
+            id="unlisted-for-listed",
+        ),
+    ],
+)
+def test_gated_query_map_matches_raw_keys_before_decoding_a_page(
+    swapped: dict[int, tuple[object, object]], error: str | None
+) -> None:
+    delegate = _Delegate()
+    substrate = delegate.substrate
+    substrate.entries = [(f"key-{n}", n) for n in range(3)]
+    substrate.values_swapped = swapped
+    subtensor = GatedSubtensor(delegate, _virtual_gate())
+    seen: list[tuple[object, object]] = []
+
+    if error is None:
+        seen.extend(subtensor.query_map("Module", "Map", [7], 90))
+        assert seen == substrate.entries
+        assert substrate.runtime.decoded == [6]
+    else:
+        # Three values for three listed keys, one under a key the node did
+        # not list: nothing decodes and no record is returned.
+        with pytest.raises(UnprovableStorageMap, match=error):
+            seen.extend(subtensor.query_map("Module", "Map", [7], 90))
+        assert seen == []
+        assert substrate.runtime.decoded == []
+    assert substrate.gated()
 
 
 def test_deepcopy_gated_subtensor_preserves_live_transport() -> None:

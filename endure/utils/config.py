@@ -149,6 +149,13 @@ def devnet_owner_vote_enabled(config: "bt.Config") -> bool:
     return getattr(getattr(config, "endure", None), "devnet_owner_vote", False) is True
 
 
+def devnet_treasury_enabled(config: "bt.Config") -> bool:
+    return (
+        getattr(getattr(config, "endure", None), "devnet_treasury_routing", False)
+        is True
+    )
+
+
 def owner_vote_network(config: "bt.Config") -> OwnerVoteNetwork | None:
     return chain_owner_vote_network(
         chain_class(config),
@@ -427,6 +434,10 @@ def check_config(cls, config: "bt.Config"):
         require_compression_runtime_allowed(config)
     if devnet_owner_vote_enabled(config):
         require_devnet_owner_vote_allowed(config)
+    if devnet_treasury_enabled(config) and not devnet_owner_vote_enabled(config):
+        raise DevOnlyConfigError(
+            "--endure.devnet_treasury_routing requires --endure.devnet_owner_vote"
+        )
 
     warn_ignored_options(config)
 
@@ -568,6 +579,11 @@ def add_args(cls, parser):
         type=_positive_int,
         default=60,
         help="Wall seconds per compressed Alpha Risk devnet round.",
+    )
+    parser.add_argument(
+        "--endure.devnet_treasury_routing",
+        action="store_true",
+        help="Rehearse treasury routing on an isolated local chain with --endure.devnet_owner_vote.",
     )
     parser.add_argument(
         "--endure.devnet_horizon_5d_seconds",

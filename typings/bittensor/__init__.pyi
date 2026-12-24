@@ -5,8 +5,10 @@ needed. Primary purpose: catch pre-v10 lowercase-API drift
 (bt.wallet -> bt.Wallet etc.) at typecheck time.
 """
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any, Self
+
+from async_substrate_interface.types import Runtime
 
 from . import mock as mock
 from .core.types import ExtrinsicResponse
@@ -19,8 +21,49 @@ class Wallet:
     @classmethod
     def add_args(cls, parser: Any) -> None: ...
 
+class _ScaleValue:
+    value: object
+
+class _AlphaBalance:
+    rao: int
+
+class _ScaleBytes:
+    def to_hex(self) -> str: ...
+
+class _ComposedCall:
+    data: _ScaleBytes
+
+class _StorageKey:
+    def to_hex(self) -> str | None: ...
+
+class _Substrate:
+    def get_chain_finalised_head(self) -> str: ...
+    def get_block_number(self, block_hash: str) -> int: ...
+    def init_runtime(
+        self, block_hash: str | None = ..., block_id: int | None = ...
+    ) -> Runtime: ...
+    def create_storage_key(
+        self,
+        pallet: str,
+        storage_function: str,
+        params: list[int | str] | None = ...,
+        block_hash: str | None = ...,
+    ) -> _StorageKey: ...
+    def rpc_request(
+        self, method: str, params: list[object] | None
+    ) -> dict[str, object]: ...
+    def compose_call(
+        self,
+        *,
+        call_module: str,
+        call_function: str,
+        call_params: Mapping[str, object],
+        block_hash: str,
+    ) -> _ComposedCall: ...
+
 class Subtensor:
     chain_endpoint: str
+    substrate: _Substrate
     def __init__(self, *args: Any, **kwargs: Any) -> None: ...
     @classmethod
     def add_args(cls, parser: Any) -> None: ...
@@ -36,6 +79,13 @@ class Subtensor:
     def get_commitment_metadata(
         self, netuid: int, hotkey_ss58: str, block: int | None = ...
     ) -> object: ...
+    def get_stake(
+        self,
+        coldkey_ss58: str,
+        hotkey_ss58: str,
+        netuid: int,
+        block: int | None = ...,
+    ) -> _AlphaBalance: ...
     def set_commitment(
         self,
         wallet: Wallet,
@@ -64,11 +114,26 @@ class Subtensor:
     def max_weight_limit(self, *args: Any, **kwargs: Any) -> float: ...
     def set_weights(self, *args: Any, **kwargs: Any) -> Any: ...
     def weights(self, netuid: int) -> Any: ...
-    def query_module(self, *args: Any, **kwargs: Any) -> Any: ...
+    def query_module(
+        self,
+        module: str,
+        name: str,
+        params: list[int | str] | None = ...,
+        block: int | None = ...,
+    ) -> _ScaleValue: ...
+    # Decoded (key, value) pairs; values are plain Python, not ScaleObj.
+    def query_map(
+        self,
+        module: str,
+        name: str,
+        params: list[int | str] | None = ...,
+        block: int | None = ...,
+    ) -> Iterable[tuple[object, object]]: ...
     def close(self) -> None: ...
 
 class MetagraphInfo:
     """Subset of SDK 10.5's chain snapshot used for emission safety."""
+
     block: int
     owner_hotkey: str | None
     owner_coldkey: str | None
@@ -80,6 +145,11 @@ class MetagraphInfo:
     # Devnet cycle evidence only; Balance values are printed, never computed on.
     incentives: list[float]
     emission: list[object]
+    # Treasury update preflight: raw u16 Kappa and integer stake in rao.
+    kappa: int
+    max_validators: int
+    active: list[bool]
+    total_stake: list[_AlphaBalance]
 
 class Metagraph:
     n: Any

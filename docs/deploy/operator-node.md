@@ -1,5 +1,8 @@
 # Run a validator or miner from published images
 
+Mainnet SN30 operators stay on [`v0.1.4`](../releases/v0.1.4.md) (key `2045`).
+[`v0.1.5`](../releases/v0.1.5.md) (key `2046`) is a testnet soak candidate.
+
 Validators and miners are independent roles. Run only the image for your role;
 a miner discovers validators through the subnet metagraph and does not need a
 local validator. These Docker examples are a recommended starting point, not a

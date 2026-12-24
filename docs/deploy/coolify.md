@@ -1,7 +1,8 @@
 # Endure team Coolify deployment — Alpha Risk testnet
 
 > **Experimental testnet topology only.** Mainnet deployments use the
-> digest-pinned operator path with `:prod` images, not this topology.
+> digest-pinned operator path with `:prod` images. The [`v0.1.5` staging candidate](../releases/v0.1.5.md)
+> starts on key `2046` with legacy voting.
 
 This is the Endure team's current staging implementation, not the default
 deployment guide for public miners or validators. Public operators should start

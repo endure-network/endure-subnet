@@ -28,6 +28,7 @@ curl --fail https://api.testnet.endure.network/risk/v1/subnets \
 
 `/health` must report `status: ok`, schema `risk.v1.subnet_alpha`, an explicit
 release source revision, and the protocol key of the selected deployment.
+Expect `2046` on the [`v0.1.5` staging candidate](releases/v0.1.5.md) and `2045` on mainnet `v0.1.4`.
 Different keys do not interoperate; the [version registry](protocol_versions.md)
 maps releases to keys. `/schemas` reports horizons in seconds: Alpha Risk uses
 `432000` (5 days) and `2592000` (30 days).

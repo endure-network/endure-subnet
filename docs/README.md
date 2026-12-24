@@ -17,6 +17,7 @@
 - [Mainnet runbook](running_on_mainnet.md) — production images and serving acknowledgement.
 - [Protocol activation history](protocol_versions.md) — retired assignments and
   the exclusive current candidate lease.
+- [v0.1.5 candidate notes](releases/v0.1.5.md) — key `2046` treasury routing, staging soak and rehearsal criteria.
 - [v0.1.4 notes](releases/v0.1.4.md) — key `2045` archive resilience and horizon-maturity blend, operator upgrade, and soak decision.
 - [v0.1.3 notes](releases/v0.1.3.md) — key `2044` identical-forecast pooling, superseded.
 - [v0.1.2 notes](releases/v0.1.2.md) — key `2043` owner burn rate, superseded.
@@ -33,9 +34,8 @@
 
 ## Design-spec index
 
-The index contains the current Alpha Risk contract and the one deliberately
-dormant Forge reference. Retired MVP and KRE designs are not public operator
-guidance and are not shipped here.
+The index contains the current Alpha Risk contract and dormant designs. Retired
+MVP and KRE designs are not public operator guidance and are not shipped here.
 
 | Status | Specification |
 | --- | --- |
@@ -44,6 +44,7 @@ guidance and are not shipped here.
 | dormant | [Forge lending V1](specs/2026-06-19-forge-lending-v1-stage1-scope.md) |
 | current | [Alpha Risk 24x7 rounds](specs/2026-07-18-alpha-risk-24x7-rounds.md) |
 | current | [Durable weight-emission confirmation](specs/2026-08-09-weight-emission-confirmation.md) |
+| dormant | [Treasury routing for scored votes](specs/2026-11-30-treasury-emission-routing.md) |
 
 ## Governance
 

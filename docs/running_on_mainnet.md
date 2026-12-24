@@ -7,7 +7,8 @@
 > image channel under the [owner release decision](releases/v0.1.4.md)
 > are supported there. Do not run a staging release candidate or a locally built image on mainnet.
 
-`v0.1.4` uses protocol key `2045` ([version contract](../endure/protocol/version_contract.py)).
+Mainnet SN30 runs `v0.1.4` on protocol key `2045`. The [`v0.1.5` candidate](releases/v0.1.5.md)
+uses key `2046` on staging pending qualification and a separate owner release decision.
 Miners and validators upgrade together; the [release notes](releases/v0.1.4.md)
 cover the upgrade.
 Supported development uses Python `>=3.12,<3.13` and Bittensor `>=10.5,<11`.
@@ -212,6 +213,52 @@ operators:
   payout.
 - **`/miners`** reports the newest pooled `weight_share` and `pool_size`, taken
   before owner withholding and the burn. The burn applies to the pooled vector.
+
+### Treasury routing candidate
+
+Key `2046` reads the owner's [treasury channel](specs/2026-11-30-treasury-emission-routing.md)
+on SN30 only under the pinned owner hotkey and `--endure.serving_stage mainnet`.
+Deploying it does not route: without a valid active record it votes the legacy
+split. A mainnet deployment still needs a separate release decision after the
+[testnet rehearsal](running_on_testnet.md#treasury-routing-rehearsal) and soak.
+Keep the legacy burn commitment intact for older validators and fallback.
+
+1. **Before deploying,** run the no-wallet `preflight` and require
+   `"deployment_vote": "legacy"`:
+
+   ```bash
+   python -m scripts.treasury_preview preflight --network finney --netuid 30
+   ```
+
+2. **Before an activation or change,** confirm which validators run the
+   approved routing release: key `2046` on their latest weights and the
+   release's build identity, as the
+   [operator preview](specs/2026-11-30-treasury-emission-routing.md#operator-preview)
+   describes. Key `2046` alone also matches the earlier testnet-only build.
+   Prepare the call with `update --network finney --netuid 30`, passing
+   each one as `--upgraded-validator`; the tool refuses unless they hold more
+   than Kappa of active permitted stake, and unless custody auto-stakes to the
+   owner validator (UID 48) with collateral off. Check the reported recipient
+   UID and auto-stake destination, then send the call data to the owner-key
+   holder to sign.
+
+Use a dedicated registered hotkey, not a prediction miner or validator. It
+does not submit forecasts, never sets weights, and has no score provenance.
+Outside stake may give it a permit; that doesn't stop routing, but one set or
+commit of weights does. Confirm the
+registration cost, immunity window, pruning exposure, and custody before
+disclosing the recipient and proposed split. Keep the treasury custody
+coldkey separate from the hotkey, the subnet owner coldkey, and every other
+registered hotkey on the subnet. Document
+who can authorize unstaking, withdrawals, and changes to auto-staking. If the
+UID is pruned or either recipient key changes, revoke, verify legacy voting,
+and qualify the new registration and custody before publishing a replacement.
+
+To roll back after an approved activation, finalize a channel revoke and watch
+for legacy votes after pending reveals and active rows roll over. A legacy
+burn-rate edit alone does not override an active channel record. If the desired
+rollback is full burn, verify the legacy burn setting as well as revocation.
+Rollback cannot reverse finalized payouts.
 
 ### Owner burn rate
 
@@ -419,8 +466,13 @@ validator already approaching inactivity.
    that value with a warning and runs the protocol floor `0`, so leftover values
    are harmless but misleading.
    Also delete the [options that no longer do anything](#ignored-options).
-3. Stop the old weight writer before starting Endure. Keep exactly one writer
-   per hotkey; do not run an external weight setter beside it.
+3. Stop the old weight writer before starting Endure. If it is an Endure
+   validator, stop it while its `/health` shows `open_weight_submissions: 0`.
+   A vote it leaves open carries the old protocol key, which the new process
+   cannot confirm: the new process holds its first vote until that vote's
+   deadline, and `/health` answers 503 from the deadline until the first new
+   vote confirms. Keep exactly one writer per hotkey; do not run an external
+   weight setter beside it.
 4. Start one final emission-enabled Endure process, with the axon on and
    `--neuron.disable_set_weights` omitted (default `false`). Verify archive
    readiness, accepted submissions, and durable weight confirmations. The
