@@ -102,11 +102,19 @@ services:
         if any(root.rglob("coldkey")):
             sys.exit("refusing: the wallets folder contains a coldkey secret")
 
+        miners = {
+            (os.environ[f"MINER{n}_WALLET"], os.environ[f"MINER{n}_HOTKEY"])
+            for n in "2345"
+        }
+        if len(miners) != 4:
+            sys.exit("refusing: two miners are set to the same hotkey")
+        if any("/" in part or part in ("", ".", "..") for pair in miners for part in pair):
+            sys.exit("refusing: wallet and hotkey settings must be plain names")
+
         wanted = set()
-        for n in "2345":
-            wallet = PurePosixPath(os.environ[f"MINER{n}_WALLET"])
-            wanted.add(wallet / "coldkeypub.txt")
-            wanted.add(wallet / "hotkeys" / os.environ[f"MINER{n}_HOTKEY"])
+        for wallet, hotkey in miners:
+            wanted.add(PurePosixPath(wallet, "coldkeypub.txt"))
+            wanted.add(PurePosixPath(wallet, "hotkeys", hotkey))
 
         files = {}
         try:

@@ -261,6 +261,47 @@ def test_wallet_init_fails_when_a_needed_file_is_missing(
         assert not _written(tmp_path / "wallets")
 
 
+def test_wallet_init_refuses_two_miners_on_one_hotkey(tmp_path: Path) -> None:
+    result = _run_wallet_init(
+        tmp_path / "wallets",
+        {
+            "MINERS_START_APPROVED": "1",
+            "MINER5_HOTKEY": "miner-2",
+            "WALLETS_TAR_B64": _bundle(BUNDLE),
+        },
+    )
+
+    assert result.returncode != 0
+    assert "same hotkey" in result.stderr
+    assert not _written(tmp_path / "wallets")
+
+
+@pytest.mark.parametrize("variable", ["MINER5_WALLET", "MINER5_HOTKEY"])
+@pytest.mark.parametrize("name", ["../../outside", "/outside", "..", ".", "", "a/b"])
+def test_wallet_init_refuses_names_that_are_paths(
+    tmp_path: Path, variable: str, name: str
+) -> None:
+    wallet, hotkey = (
+        (name, "miner-5") if variable == "MINER5_WALLET" else (WALLET, name)
+    )
+    matching = {
+        f"{wallet}/coldkeypub.txt": SECRET,
+        f"{wallet}/hotkeys/{hotkey}": SECRET,
+    }
+    result = _run_wallet_init(
+        tmp_path / "wallets",
+        {
+            "MINERS_START_APPROVED": "1",
+            variable: name,
+            "WALLETS_TAR_B64": _bundle(BUNDLE | matching),
+        },
+    )
+
+    assert result.returncode != 0
+    assert "must be plain names" in result.stderr
+    assert not _written(tmp_path)
+
+
 def test_wallet_init_refuses_an_unreadable_bundle(tmp_path: Path) -> None:
     truncated = base64.b64encode(base64.b64decode(_bundle(BUNDLE))[:700]).decode()
     for payload in (f"{SECRET}!", base64.b64encode(b"x" * 600).decode(), truncated):

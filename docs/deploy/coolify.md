@@ -125,14 +125,16 @@ nothing either way.
 
 Use `docker-compose.shared-host.yaml` when the miners must share a host with a
 validator. It pulls a published image instead of building, and caps each miner
-at 3 GiB of memory without swap, one CPU and 256 processes or threads: leave 12 GiB and
-four CPUs free for the four miners. Besides the variables above it requires:
+at 3 GiB of memory without swap, one CPU and 256 processes or threads: leave
+12 GiB and four CPUs free for the four miners. Besides the variables above it
+requires:
 
 - `MINER_IMAGE` — the published miner image for the validator's release, pinned
   by digest: `ghcr.io/endure-network/endure-subnet-miner@sha256:<digest>`.
 - `VALIDATOR_AXON_OVERRIDES` — the local validator's route,
-  `<validator hotkey>=host.docker.internal:8091`. Other validators are still
-  reached at their on-chain address.
+  `<validator hotkey>=host.docker.internal:8091`. The host firewall must let
+  containers reach that port. Other validators are still reached at their
+  on-chain address.
 - `SOAK_MINERS_ROOT` — an absolute host folder for the wallets and miner state.
   Create it first; a missing folder fails the deployment:
 
@@ -140,24 +142,29 @@ four CPUs free for the four miners. Besides the variables above it requires:
   sudo install -d -m 0700 <root> <root>/wallets <root>/miner-{2,3,4,5}-state
   ```
 
-- `MINERS_START_APPROVED` — the start gate. Unless it is exactly `1`, the wallet
-  initializer fails and no miner starts. It does not stop running miners.
+- `MINERS_START_APPROVED` — the start gate for all four miners. Unless it is
+  exactly `1`, the wallet initializer fails and no miner starts. Keep it at `1`
+  while the miners should run: a Coolify redeploy removes the running containers
+  first, so with the gate closed all four stay down.
 
 The initializer writes only `coldkeypub.txt` and the hotkeys of miners 2 to 5,
-and fails if one is missing from the bundle.
+and fails if one is missing from the bundle. If the wallet is not named
+`endure-testnet`, set `MINER2_WALLET` through `MINER5_WALLET`.
 
-### Moving a miner between hosts
+### Moving miners between hosts
 
 Never run two copies of one hotkey: they overwrite each other's axon and submit
-conflicting commits.
+conflicting commits. The shared-host file starts miners 2 to 5 together, so move
+all four at once.
 
-1. Wait until the miner has revealed for the current round, and finish before
-   the next commit window opens
+1. Wait until all four miners have revealed for the current round, and finish
+   before the next commit window opens
    ([round windows](../mining.md#commit-reveal-and-scoring)).
-2. Stop the old copy and make sure nothing restarts it. Redeploying the
+2. Stop all four old copies and make sure nothing restarts them. Redeploying the
    five-miner application starts all five again.
-3. Set `MINERS_START_APPROVED=1` on the new host and deploy.
-4. Check that the miner's axon advertises the new address and that its next
+3. Set `MINERS_START_APPROVED=1` on the new host and deploy. This starts miners
+   2 to 5.
+4. Check that each miner's axon advertises the new address and that its next
    commit is accepted.
 
 ## Durable state
