@@ -183,6 +183,7 @@ class Axon:
 
 class Dendrite:
     keypair: Any
+    synapse_history: list["Synapse"]
     def __init__(
         self, wallet: Wallet | None = ..., *args: Any, **kwargs: Any
     ) -> None: ...

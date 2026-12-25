@@ -1,3 +1,5 @@
+import asyncio
+import socket
 import threading
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -341,6 +343,11 @@ def test_miner_warns_when_validator_stake_weight_gate_is_live(
     )
 
 
+def _install_dendrite(miner, fake) -> None:  # noqa: ANN001
+    fake.synapse_history = []
+    miner.dendrite = fake
+
+
 class _FakeAxon:
     def __init__(self, hotkey: str, ip: str = "203.0.113.1", port: int = 8091) -> None:
         self.hotkey = hotkey
@@ -390,7 +397,7 @@ async def test_send_counts_acceptances_and_skips_acked_validators(
             responses.append(response)
         return responses
 
-    miner.dendrite = fake_dendrite
+    _install_dendrite(miner, fake_dendrite)
 
     synapse = SubmitCommit(
         round_id="2023-03-06",
@@ -406,6 +413,73 @@ async def test_send_counts_acceptances_and_skips_acked_validators(
     second = await miner._send(synapse.model_copy())
     assert second == 2
     assert pushed[1] == ["hk-v2"]  # hk-v1 already accepted — not re-pushed
+
+
+async def test_send_leaves_no_request_history_in_a_real_dendrite(
+    mock_miner_config: bt.Config,
+) -> None:
+    from endure.protocol.synapses import SubmitCommit
+    from endure.protocol.version_contract import CURRENT_VERSION_KEY
+    from neurons.miner import Miner
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        closed_port = probe.getsockname()[1]
+    miner = Miner(config=mock_miner_config)
+    metagraph = _FakeMetagraph()
+    metagraph.axons = [
+        _FakeAxon(hotkey, "127.0.0.1", closed_port) for hotkey in metagraph.hotkeys
+    ]
+    miner.metagraph = metagraph
+    miner.uid = 2  # hk-self
+    with patch("bittensor.utils.networking.get_external_ip", return_value="127.0.0.1"):
+        dendrite = bt.Dendrite(wallet=miner.wallet)
+    miner.dendrite = dendrite
+    synapse = SubmitCommit(
+        round_id="2023-03-06",
+        schema_id=RISK_SCHEMA_ID,
+        spec_version=CURRENT_VERSION_KEY,
+        bundle_hash="ab" * 32,
+    )
+
+    try:
+        for _ in range(3):
+            assert await miner._send(synapse.model_copy()) == 0
+            assert dendrite.synapse_history == []
+    finally:
+        await dendrite.aclose_session()
+
+
+@pytest.mark.parametrize("error", (RuntimeError, asyncio.CancelledError))
+async def test_send_clears_request_history_when_the_push_does_not_return(
+    mock_miner_config: bt.Config,
+    error: type[BaseException],
+) -> None:
+    from endure.protocol.synapses import SubmitCommit
+    from endure.protocol.version_contract import CURRENT_VERSION_KEY
+    from neurons.miner import Miner
+
+    miner = Miner(config=mock_miner_config)
+    miner.metagraph = _FakeMetagraph()
+    miner.uid = 2  # hk-self
+
+    async def fake_dendrite(*, axons, synapse, timeout, deserialize):  # noqa: ANN001, ANN202
+        fake_dendrite.synapse_history.append(synapse)
+        raise error
+
+    _install_dendrite(miner, fake_dendrite)
+
+    with pytest.raises(error):
+        await miner._send(
+            SubmitCommit(
+                round_id="2023-03-06",
+                schema_id=RISK_SCHEMA_ID,
+                spec_version=CURRENT_VERSION_KEY,
+                bundle_hash="ab" * 32,
+            )
+        )
+
+    assert fake_dendrite.synapse_history == []
 
 
 async def test_send_applies_validator_axon_overrides(
@@ -431,7 +505,7 @@ async def test_send_applies_validator_axon_overrides(
             responses.append(response)
         return responses
 
-    miner.dendrite = fake_dendrite
+    _install_dendrite(miner, fake_dendrite)
 
     await miner._send(
         SubmitCommit(
@@ -478,7 +552,7 @@ async def test_send_skips_peers_below_the_validator_stake_floor(
             responses.append(response)
         return responses
 
-    miner.dendrite = fake_dendrite
+    _install_dendrite(miner, fake_dendrite)
 
     total = await miner._send(
         SubmitCommit(
@@ -532,7 +606,7 @@ async def test_send_zero_stake_floor_disables_the_gate(
         pushed.append([axon.hotkey for axon in axons])
         return [synapse.model_copy() for _ in axons]
 
-    miner.dendrite = fake_dendrite
+    _install_dendrite(miner, fake_dendrite)
 
     await miner._send(
         SubmitCommit(
@@ -579,7 +653,7 @@ async def test_send_stops_retrying_canonical_unknown_synapse_rejections(
             responses.append(response)
         return responses
 
-    miner.dendrite = fake_dendrite
+    _install_dendrite(miner, fake_dendrite)
 
     synapse = SubmitCommit(
         round_id="2023-03-06",
@@ -626,7 +700,7 @@ async def test_send_logs_the_rejection_reason_for_refused_pushes(
             responses.append(response)
         return responses
 
-    miner.dendrite = fake_dendrite
+    _install_dendrite(miner, fake_dendrite)
     warning_mock = MagicMock()
     monkeypatch.setattr(bt.logging, "warning", warning_mock)
 
@@ -685,7 +759,7 @@ async def test_send_dedups_rotating_reasons_and_labels_transport_failures(
             responses.append(response)
         return responses
 
-    miner.dendrite = fake_dendrite
+    _install_dendrite(miner, fake_dendrite)
     warning_mock = MagicMock()
     monkeypatch.setattr(bt.logging, "warning", warning_mock)
 
@@ -763,7 +837,7 @@ async def test_send_retries_generic_http_404_responses(
             responses.append(response)
         return responses
 
-    miner.dendrite = fake_dendrite
+    _install_dendrite(miner, fake_dendrite)
     synapse = SubmitCommit(
         round_id="2023-03-06",
         schema_id=RISK_SCHEMA_ID,
@@ -796,7 +870,7 @@ async def test_send_handles_short_stake_weight_snapshot(
         pushed.append([axon.hotkey for axon in axons])
         return [synapse.model_copy() for _ in axons]
 
-    miner.dendrite = fake_dendrite
+    _install_dendrite(miner, fake_dendrite)
 
     await miner._send(
         SubmitCommit(
@@ -836,7 +910,7 @@ async def test_unknown_synapse_tracking_evicts_after_twenty_rounds(
             responses.append(response)
         return responses
 
-    miner.dendrite = fake_dendrite
+    _install_dendrite(miner, fake_dendrite)
     for day in range(1, 22):
         await miner._send(
             SubmitCommit(

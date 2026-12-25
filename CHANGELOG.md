@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Miners discard the dendrite's request history after each push, so memory no
+  longer grows with every request sent.
 - Market-data reads make one bounded SDK attempt, so a timed-out read frees its
   worker about one timeout later; archive clients close without error or leaked memory.
 
