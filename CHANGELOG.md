@@ -4,6 +4,8 @@
 
 - Market-data reads make one bounded SDK attempt, so a timed-out read frees its
   worker about one timeout later; archive clients close without error or leaked memory.
+- A second soak-miner compose file runs miners 2 to 5 beside a validator from a
+  published image, with resource limits and a start gate.
 
 ## v0.1.5 — treasury routing testnet soak candidate
 

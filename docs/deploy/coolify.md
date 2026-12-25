@@ -14,10 +14,14 @@ applications. The validator needs durable database storage and independent
 backups; every miner needs durable commit/reveal state. Do not publish endpoint
 credentials, wallet contents, backup locations, or host details.
 
-Use the repository's two deployment files:
+Use the repository's three deployment files:
 
 - `deploy/soak/docker-compose.yaml` — validator and read API.
-- `deploy/soak-miners/docker-compose.yaml` — five reference miners.
+- `deploy/soak-miners/docker-compose.yaml` — five reference miners on their own
+  host, built from the checkout.
+- `deploy/soak-miners/docker-compose.shared-host.yaml` — miners 2 to 5 beside a
+  validator, from a published image. See
+  [miners beside a validator](#miners-beside-a-validator).
 
 The root `docker-compose.yml` is a local reference topology, not a supported
 public deployment boundary. The files under `deploy/soak/` implement the
@@ -25,20 +29,22 @@ team-operated Coolify soak and its documented testnet-only wallet bootstrap.
 
 ## Network and ports
 
-- Publish axon ports `8091`–`8096` directly on stable public IP addresses and
-  set `EXTERNAL_IP` to the relevant host address. Bittensor advertises an IP and
-  port on-chain; do not place axons behind an HTTP reverse proxy.
+- Publish axon ports `8091`–`8096` (`8095`–`8098` for the shared-host miners)
+  directly on stable public IP addresses and set `EXTERNAL_IP` to the relevant
+  host address. Bittensor advertises an IP and port on-chain; do not place axons
+  behind an HTTP reverse proxy.
 - Route validator port `8714` through Coolify's private Compose network, TLS,
   and rate limiting. The soak compose file does not publish that port on the
   host, so the proxy is the only external path. The container healthcheck uses
   `/live` for process liveness; monitor `/health` separately for operational
   readiness.
-- Run the validator and miners on separate hosts. This avoids local public-IP
-  hairpin failures and separates their archive-node request budgets.
+- Prefer separate hosts for the validator and the miners: that avoids local
+  public-IP hairpin failures and separates their archive-node request budgets.
+  On one host, run the miners only from the shared-host file.
 
 ## Required configuration
 
-Both applications require:
+Every application requires:
 
 - `NETUID` — the registered testnet subnet identifier.
 - `EXTERNAL_IP` — the public address advertised by that host's axons.
@@ -56,8 +62,8 @@ The compose files derive the `ENDURE_SOURCE_REVISION` and
 `ENDURE_IMAGE_VERSION` build arguments from Coolify's predefined
 `SOURCE_COMMIT` variable — the commit Coolify actually checked out — so an
 auto-deploy of a new branch tip cannot build new code under a stale label.
-`SOURCE_COMMIT` is required. Outside Coolify, export
-`SOURCE_COMMIT=$(git rev-parse HEAD)` before building; without it the compose
+`SOURCE_COMMIT` is required by the two files that build. Outside Coolify,
+export `SOURCE_COMMIT=$(git rev-parse HEAD)` before building; without it those
 files render the identity pair `unknown`/`sha-unknown`, which the image's
 release-identity check refuses. The former `ENDURE_SOURCE_REVISION` /
 `ENDURE_IMAGE_VERSION` manual fallback and the implicit `dev`-image default are
@@ -69,9 +75,10 @@ exactly one variable.
 
 `WALLETS_TAR_B64` is a deliberate exception for this team-operated testnet
 soak. The one-shot initializer rejects any archive containing a file named
-`coldkey`, then extracts the hotkeys into a named volume mounted read-only by
-the neurons. Privileged host and container administrators can inspect runtime
-environment values, so treat the included hotkeys as testnet-only credentials.
+`coldkey`, then extracts the hotkeys into a named volume (a host folder in the
+shared-host file) mounted read-only by the neurons. Privileged host and
+container administrators can inspect runtime environment values, so treat the
+included hotkeys as testnet-only credentials.
 
 Never use this mechanism for a coldkey, mnemonic, mainnet hotkey, third-party
 operator deployment, or public support report. Rotate a hotkey if the Coolify
@@ -114,6 +121,52 @@ Rebuild `WALLETS_TAR_B64` from `endure-soak/coldkeypub.txt` and
 through `miner-5`), and redeploy it. The old hotkeys keep their UIDs and earn
 nothing either way.
 
+### Miners beside a validator
+
+Use `docker-compose.shared-host.yaml` when the miners must share a host with a
+validator. It pulls a published image instead of building, and caps each miner
+at 3 GiB of memory without swap, one CPU and 256 processes or threads: leave
+12 GiB and four CPUs free for the four miners. Besides the variables above it
+requires:
+
+- `MINER_IMAGE` — the published miner image for the validator's release, pinned
+  by digest: `ghcr.io/endure-network/endure-subnet-miner@sha256:<digest>`.
+- `VALIDATOR_AXON_OVERRIDES` — the local validator's route,
+  `<validator hotkey>=host.docker.internal:8091`. The host firewall must let
+  containers reach that port. Other validators are still reached at their
+  on-chain address.
+- `SOAK_MINERS_ROOT` — an absolute host folder for the wallets and miner state.
+  Create it first; a missing folder fails the deployment:
+
+  ```bash
+  sudo install -d -m 0700 <root> <root>/wallets <root>/miner-{2,3,4,5}-state
+  ```
+
+- `MINERS_START_APPROVED` — the start gate for all four miners. Unless it is
+  exactly `1`, the wallet initializer fails and no miner starts. Keep it at `1`
+  while the miners should run: a Coolify redeploy removes the running containers
+  first, so with the gate closed all four stay down.
+
+The initializer writes only `coldkeypub.txt` and the hotkeys of miners 2 to 5,
+and fails if one is missing from the bundle. If the wallet is not named
+`endure-testnet`, set `MINER2_WALLET` through `MINER5_WALLET`.
+
+### Moving miners between hosts
+
+Never run two copies of one hotkey: they overwrite each other's axon and submit
+conflicting commits. The shared-host file starts miners 2 to 5 together, so move
+all four at once.
+
+1. Wait until all four miners have revealed for the current round, and finish
+   before the next commit window opens
+   ([round windows](../mining.md#commit-reveal-and-scoring)).
+2. Stop all four old copies and make sure nothing restarts them. Redeploying the
+   five-miner application starts all five again.
+3. Set `MINERS_START_APPROVED=1` on the new host and deploy. This starts miners
+   2 to 5.
+4. Check that each miner's axon advertises the new address and that its next
+   commit is accepted.
+
 ## Durable state
 
 | Mount | Purpose |
@@ -121,7 +174,10 @@ nothing either way.
 | Validator `/data` | SQLite database in the `validator-data` named volume. |
 | Validator `/data/backups` | Host-backed SQLite snapshots, independent from the primary volume. |
 | Miner `/root/.bittensor/miners` | Nonce and round state required for restart-safe reveals. |
-| Neuron `/root/.bittensor/wallets` | Hotkey-only named volume, mounted read-only. |
+| Neuron `/root/.bittensor/wallets` | Hotkey-only wallet files, mounted read-only. |
+
+The shared-host file keeps both miner mounts in host folders under
+`SOAK_MINERS_ROOT`; the other files use named volumes.
 
 Disable automatic pruning of unused volumes on every stateful host. A named
 volume can become temporarily unreferenced during deployment and is not a

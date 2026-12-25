@@ -121,6 +121,10 @@ jobs:
           export WALLETS_TAR_B64
           docker compose -f deploy/soak/docker-compose.yaml config
           docker compose -f deploy/soak-miners/docker-compose.yaml config
+          MINER_IMAGE="registry.example/miner@sha256:$(printf '0%.0s' {1..64})" \
+          VALIDATOR_AXON_OVERRIDES=validator-hotkey=host.docker.internal:8091 \
+          SOAK_MINERS_ROOT=/tmp/endure-soak-miners \
+            docker compose -f deploy/soak-miners/docker-compose.shared-host.yaml config
           docker compose --env-file deploy/operator-node/env.example \
             -f deploy/operator-node/docker-compose.yaml config
           docker compose -f docker-compose.yml config

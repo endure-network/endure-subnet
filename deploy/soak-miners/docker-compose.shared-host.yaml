@@ -1,0 +1,240 @@
+# Alpha Risk testnet soak — miners 2 to 5 beside a validator on one host.
+#
+# Use docker-compose.yaml in this folder on a dedicated miner host. This file
+# never builds, caps what each miner can use, and reaches the validator through
+# the host gateway instead of the host's own public IP. There is no miner-1.
+# Setup and moving a miner between hosts: docs/deploy/coolify.md.
+#
+# Required env: NETUID, EXTERNAL_IP (this host's public IP), WALLETS_TAR_B64
+# (base64 tar of coldkeypub + hotkeys; never the coldkey secret), MINER_IMAGE
+# (published miner image pinned by digest), VALIDATOR_AXON_OVERRIDES
+# (<validator hotkey>=host.docker.internal:<axon port>), SOAK_MINERS_ROOT
+# (absolute host folder holding wallets/ and miner-2-state/ to miner-5-state/,
+# created beforehand), MINERS_START_APPROVED (exactly 1, or nothing starts).
+# Optional, as in docker-compose.yaml: CHAIN, MARKET_DATA_ENDPOINT,
+# MINER2_WALLET to MINER5_WALLET, MINER2_HOTKEY to MINER5_HOTKEY.
+#
+# Coolify's compose parser rejects ${VAR:?message} in a volume source and can
+# turn a short-form ${VAR}/path mount into a named volume. The mounts are
+# therefore long-form binds on a plain ${SOAK_MINERS_ROOT}, and wallet-init's
+# environment is what makes that variable required.
+
+x-ops: &ops
+  restart: unless-stopped
+  stop_grace_period: 45s
+  init: true
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+x-miner: &miner
+  <<: *ops
+  image: ${MINER_IMAGE:?set MINER_IMAGE to the published miner image pinned by digest}
+  # memswap_limit equal to mem_limit means no swap.
+  mem_limit: 3g
+  memswap_limit: 3g
+  cpus: 1.0
+  pids_limit: 256
+  extra_hosts: ["host.docker.internal:host-gateway"]
+  depends_on:
+    wallet-init:
+      condition: service_completed_successfully
+  healthcheck:
+    test:
+      [
+        "CMD",
+        "python",
+        "-c",
+        "import os, socket; s=socket.create_connection(('127.0.0.1', int(os.environ['MINER_AXON_PORT'])), timeout=5); s.close()",
+      ]
+    interval: 30s
+    timeout: 10s
+    retries: 3
+    start_period: 180s
+
+# create_host_path: false makes a mistyped or missing folder fail the deploy
+# instead of starting a miner on empty state.
+x-wallets-mount: &wallets-mount
+  type: bind
+  source: ${SOAK_MINERS_ROOT}/wallets
+  target: /root/.bittensor/wallets
+  read_only: true
+  bind: { create_host_path: false }
+
+services:
+  wallet-init:
+    image: python:3.12-slim@sha256:57cd7c3a7a273101a6485ba99423ee568157882804b1124b4dd04266317710de
+    restart: "no"
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 0.5
+    pids_limit: 32
+    environment:
+      MINERS_START_APPROVED: ${MINERS_START_APPROVED:-0}
+      SOAK_MINERS_ROOT: ${SOAK_MINERS_ROOT:?set SOAK_MINERS_ROOT to an absolute host folder}
+      WALLETS_TAR_B64: ${WALLETS_TAR_B64:?provide base64 tar of hotkeys + coldkeypub}
+      MINER2_WALLET: ${MINER2_WALLET:-endure-testnet}
+      MINER2_HOTKEY: ${MINER2_HOTKEY:-miner-2}
+      MINER3_WALLET: ${MINER3_WALLET:-endure-testnet}
+      MINER3_HOTKEY: ${MINER3_HOTKEY:-miner-3}
+      MINER4_WALLET: ${MINER4_WALLET:-endure-testnet}
+      MINER4_HOTKEY: ${MINER4_HOTKEY:-miner-4}
+      MINER5_WALLET: ${MINER5_WALLET:-endure-testnet}
+      MINER5_HOTKEY: ${MINER5_HOTKEY:-miner-5}
+    volumes:
+      - type: bind
+        source: ${SOAK_MINERS_ROOT}/wallets
+        target: /wallets
+        bind: { create_host_path: false }
+    command:
+      - python
+      - -c
+      - |
+        import base64, io, os, sys, tarfile
+        from pathlib import Path, PurePosixPath
+
+        if os.environ.get("MINERS_START_APPROVED") != "1":
+            sys.exit("refusing: MINERS_START_APPROVED is not exactly 1")
+
+        root = Path("/wallets")
+        if any(root.rglob("coldkey")):
+            sys.exit("refusing: the wallets folder contains a coldkey secret")
+
+        miners = {
+            (os.environ[f"MINER{n}_WALLET"], os.environ[f"MINER{n}_HOTKEY"])
+            for n in "2345"
+        }
+        if len(miners) != 4:
+            sys.exit("refusing: two miners are set to the same hotkey")
+        if any("/" in part or part in ("", ".", "..") for pair in miners for part in pair):
+            sys.exit("refusing: wallet and hotkey settings must be plain names")
+
+        wanted = set()
+        for wallet, hotkey in miners:
+            wanted.add(PurePosixPath(wallet, "coldkeypub.txt"))
+            wanted.add(PurePosixPath(wallet, "hotkeys", hotkey))
+
+        files = {}
+        try:
+            encoded = "".join(os.environ["WALLETS_TAR_B64"].split())
+            bundle = io.BytesIO(base64.b64decode(encoded, validate=True))
+            with tarfile.open(fileobj=bundle, mode="r:") as tar:
+                members = {PurePosixPath(m.name): m for m in tar.getmembers()}
+                if any(name.name == "coldkey" for name in members):
+                    sys.exit("refusing: wallet tar contains a coldkey secret")
+                for name in sorted(wanted):
+                    member = members.get(name)
+                    if member is None or not member.isreg() or not member.size:
+                        sys.exit(f"refusing: wallet tar has no usable {name}")
+                    files[name] = tar.extractfile(member).read()
+        except (ValueError, tarfile.TarError):
+            sys.exit("refusing: WALLETS_TAR_B64 is not a base64 uncompressed tar")
+
+        os.umask(0o077)
+        for name, data in files.items():
+            target = root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            print(target)
+
+  miner-2:
+    <<: *miner
+    volumes:
+      - *wallets-mount
+      - type: bind
+        source: ${SOAK_MINERS_ROOT}/miner-2-state
+        target: /root/.bittensor/miners
+        bind: { create_host_path: false }
+    ports: ["8095:8095"]
+    environment: { PYTHONUNBUFFERED: "1", MINER_AXON_PORT: "8095" }
+    command:
+      [
+        "--netuid", "${NETUID:?set NETUID}",
+        "--subtensor.network", "${CHAIN:-test}",
+        "--wallet.name", "${MINER2_WALLET:-endure-testnet}",
+        "--wallet.hotkey", "${MINER2_HOTKEY:-miner-2}",
+        "--endure.serving_stage", "testnet",
+        "--endure.market_data_endpoint", "${MARKET_DATA_ENDPOINT:-wss://archive.chain.opentensor.ai:443}",
+        "--endure.min_validator_stake_weight", "1000",
+        "--endure.validator_axon_overrides", "${VALIDATOR_AXON_OVERRIDES:?set VALIDATOR_AXON_OVERRIDES to <validator hotkey>=host.docker.internal:<axon port>}",
+        "--axon.port", "8095",
+        "--axon.external_ip", "${EXTERNAL_IP:?set EXTERNAL_IP}",
+        "--logging.info",
+      ]
+
+  miner-3:
+    <<: *miner
+    volumes:
+      - *wallets-mount
+      - type: bind
+        source: ${SOAK_MINERS_ROOT}/miner-3-state
+        target: /root/.bittensor/miners
+        bind: { create_host_path: false }
+    ports: ["8096:8096"]
+    environment: { PYTHONUNBUFFERED: "1", MINER_AXON_PORT: "8096" }
+    command:
+      [
+        "--netuid", "${NETUID:?set NETUID}",
+        "--subtensor.network", "${CHAIN:-test}",
+        "--wallet.name", "${MINER3_WALLET:-endure-testnet}",
+        "--wallet.hotkey", "${MINER3_HOTKEY:-miner-3}",
+        "--endure.serving_stage", "testnet",
+        "--endure.market_data_endpoint", "${MARKET_DATA_ENDPOINT:-wss://archive.chain.opentensor.ai:443}",
+        "--endure.min_validator_stake_weight", "1000",
+        "--endure.validator_axon_overrides", "${VALIDATOR_AXON_OVERRIDES:?set VALIDATOR_AXON_OVERRIDES to <validator hotkey>=host.docker.internal:<axon port>}",
+        "--axon.port", "8096",
+        "--axon.external_ip", "${EXTERNAL_IP:?set EXTERNAL_IP}",
+        "--logging.info",
+      ]
+
+  miner-4:
+    <<: *miner
+    volumes:
+      - *wallets-mount
+      - type: bind
+        source: ${SOAK_MINERS_ROOT}/miner-4-state
+        target: /root/.bittensor/miners
+        bind: { create_host_path: false }
+    ports: ["8097:8097"]
+    environment: { PYTHONUNBUFFERED: "1", MINER_AXON_PORT: "8097" }
+    command:
+      [
+        "--netuid", "${NETUID:?set NETUID}",
+        "--subtensor.network", "${CHAIN:-test}",
+        "--wallet.name", "${MINER4_WALLET:-endure-testnet}",
+        "--wallet.hotkey", "${MINER4_HOTKEY:-miner-4}",
+        "--endure.serving_stage", "testnet",
+        "--endure.market_data_endpoint", "${MARKET_DATA_ENDPOINT:-wss://archive.chain.opentensor.ai:443}",
+        "--endure.min_validator_stake_weight", "1000",
+        "--endure.validator_axon_overrides", "${VALIDATOR_AXON_OVERRIDES:?set VALIDATOR_AXON_OVERRIDES to <validator hotkey>=host.docker.internal:<axon port>}",
+        "--axon.port", "8097",
+        "--axon.external_ip", "${EXTERNAL_IP:?set EXTERNAL_IP}",
+        "--logging.info",
+      ]
+
+  miner-5:
+    <<: *miner
+    volumes:
+      - *wallets-mount
+      - type: bind
+        source: ${SOAK_MINERS_ROOT}/miner-5-state
+        target: /root/.bittensor/miners
+        bind: { create_host_path: false }
+    ports: ["8098:8098"]
+    environment: { PYTHONUNBUFFERED: "1", MINER_AXON_PORT: "8098" }
+    command:
+      [
+        "--netuid", "${NETUID:?set NETUID}",
+        "--subtensor.network", "${CHAIN:-test}",
+        "--wallet.name", "${MINER5_WALLET:-endure-testnet}",
+        "--wallet.hotkey", "${MINER5_HOTKEY:-miner-5}",
+        "--endure.serving_stage", "testnet",
+        "--endure.market_data_endpoint", "${MARKET_DATA_ENDPOINT:-wss://archive.chain.opentensor.ai:443}",
+        "--endure.min_validator_stake_weight", "1000",
+        "--endure.validator_axon_overrides", "${VALIDATOR_AXON_OVERRIDES:?set VALIDATOR_AXON_OVERRIDES to <validator hotkey>=host.docker.internal:<axon port>}",
+        "--axon.port", "8098",
+        "--axon.external_ip", "${EXTERNAL_IP:?set EXTERNAL_IP}",
+        "--logging.info",
+      ]
