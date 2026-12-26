@@ -73,9 +73,10 @@ LIVE_MARKET_DATA_MAX_ABANDONED_WORKERS: Final = 3
 # The SDK retries a request itself, five times with 60 s waits, on a new
 # connection per retry that it never closes. Each archive client makes one SDK
 # attempt per request, bounded by the request timeout; retries happen in this
-# module. A call abandoned on timeout ends, and frees its worker, at its first
-# unanswered request. While the archive still answers, the call runs to its end,
-# with up to one timeout for each request it has left.
+# module. A call abandoned on timeout sends nothing more after an unanswered
+# request, and its worker is free once the call has cleaned up and returned.
+# While the archive still answers, the call runs to its end, with up to one
+# timeout for each request it has left.
 LIVE_MARKET_DATA_SDK_MAX_RETRIES: Final = 1
 # The SDK also repeats a request that gets this RPC error, with no limit or pause.
 _SDK_REPEATED_RPC_ERROR: Final = "Failed to get runtime version"
@@ -153,9 +154,19 @@ def _is_archive_request_rate_limited(error: BaseException) -> bool:
 _MISSING_HISTORY_MARKERS: Final = ("UnknownBlock", "State already discarded")
 
 
+class ArchiveRuntimeUnavailable(SubstrateRequestException):
+    """The archive could not read its runtime version for a request.
+
+    Always transient, whatever cause its message names: never missing history,
+    and the client is replaced even if the archive throttled it as well.
+    """
+
+
 def _is_missing_history(error: BaseException) -> bool:
     # The SDK's retry substrate raises StateDiscardedError; a raw substrate
     # surfaces the node's "UnknownBlock: State already discarded" RPC error.
+    if isinstance(error, ArchiveRuntimeUnavailable):
+        return False
     if isinstance(error, LookupError | StateDiscardedError):
         return True
     return isinstance(error, SubstrateRequestException) and any(
@@ -326,7 +337,7 @@ class _ClosingSubstrateInterface(SubstrateInterface):
                 if isinstance(response, dict) and "error" in response:
                     message = response["error"]["message"]
                     if _SDK_REPEATED_RPC_ERROR in message:
-                        raise SubstrateRequestException(message)
+                        raise ArchiveRuntimeUnavailable(message)
         return results
 
 
@@ -537,7 +548,9 @@ class BittensorSubnetInfoFetcher:
         except Exception as error:  # noqa: BLE001 — SDK failures must void snapshots
             # The cached SDK connection may be poisoned after any operation error.
             # A throttled source additionally waits out the cooldown.
-            if not _is_archive_request_rate_limited(error):
+            if isinstance(
+                error, ArchiveRuntimeUnavailable
+            ) or not _is_archive_request_rate_limited(error):
                 self._executor.submit(
                     _close_archive_clients, self._subtensor, self._substrate
                 )
@@ -574,8 +587,9 @@ class BittensorSubnetInfoFetcher:
             # Python cannot cancel a running RPC. Replace its executor without
             # waiting, but cap still-live abandoned workers before admitting more
             # work so a permanently hung archive cannot grow threads unboundedly.
-            # The SDK attempt bound (LIVE_MARKET_DATA_SDK_MAX_RETRIES) ends an
-            # abandoned call, freeing its slot, at its first unanswered request.
+            # The SDK attempt bound (LIVE_MARKET_DATA_SDK_MAX_RETRIES) stops an
+            # abandoned call at its first unanswered request; its slot frees when
+            # the call returns.
             future.cancel()
             old_executor = self._executor
             if close_result_on_timeout:

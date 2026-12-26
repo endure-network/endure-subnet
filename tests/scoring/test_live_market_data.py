@@ -748,6 +748,7 @@ class UpgradingArchive:
 
     failing_read: tuple[str, object]
     failures: float
+    cause: str = ""
     spec_version: int = 1
     reads: int = 0
 
@@ -764,7 +765,7 @@ class UpgradingArchive:
                 self.failures -= 1
                 self.spec_version += 1
             if client.spec_version != self.spec_version:
-                message = "Client error: Failed to get runtime version"
+                message = f"Client error: Failed to get runtime version{self.cause}"
                 return {"error": {"code": 4003, "message": message}}
         if method == "state_getRuntimeVersion":
             client.spec_version = self.spec_version
@@ -819,7 +820,9 @@ def _upgrading_archive_provider(
     return LiveAlphaPriceProvider(
         config=LiveAlphaPriceProviderConfig(endpoint="mock://archive", max_attempts=6),
         fetcher=BittensorSubnetInfoFetcher(
-            "mock://archive", min_request_interval_seconds=0.0
+            "mock://archive",
+            now_fn=lambda: clock[-1],
+            min_request_interval_seconds=0.0,
         ),
         sleep=sleep,
         now_fn=lambda: clock[-1],
@@ -856,15 +859,41 @@ def test_a_runtime_version_error_is_retried_only_by_the_provider(
     provider._fetcher.close()
 
 
+@pytest.mark.parametrize("failing_read", [TIMESTAMP_READ, HEAD_READ])
+def test_a_throttled_runtime_version_error_still_replaces_the_client(
+    monkeypatch: pytest.MonkeyPatch, failing_read: tuple[str, object]
+) -> None:
+    # Given: an archive that names throttling as the cause of its three errors.
+    archive = UpgradingArchive(
+        failing_read, 3, cause=": Historical work rate limit exceeded"
+    )
+    clock = [0.0]
+    provider = _upgrading_archive_provider(monkeypatch, archive, clock)
+
+    # When: a read goes through the archive or the reserve client.
+    if failing_read == TIMESTAMP_READ:
+        assert provider._timestamp_at_block(42) == 100
+    else:
+        assert provider._current_block() == 100
+
+    # Then: each retry waited out the cooldown, and the last one read the new
+    # runtime instead of repeating on the throttled client.
+    assert archive.reads == 4
+    assert clock[-1] >= 3 * LIVE_MARKET_DATA_RATE_LIMIT_COOLDOWN_SECONDS
+    provider._fetcher.close()
+
+
+@pytest.mark.parametrize("cause", ["", ": UnknownBlock: State already discarded"])
 @pytest.mark.parametrize(
     "failing_read", [TIMESTAMP_READ, ("state_getRuntimeVersion", ANY)]
 )
 def test_archive_probe_stays_unverified_on_runtime_version_errors(
-    monkeypatch: pytest.MonkeyPatch, failing_read: tuple[str, object]
+    monkeypatch: pytest.MonkeyPatch, failing_read: tuple[str, object], cause: str
 ) -> None:
     # Given: an archive that always fails its timestamp reads, or the runtime
-    # reads a client makes while it connects, with the runtime-version error.
-    archive = UpgradingArchive(failing_read, float("inf"))
+    # reads a client makes while it connects, with the runtime-version error,
+    # even one whose cause reads like a pruned node's.
+    archive = UpgradingArchive(failing_read, float("inf"), cause=cause)
     clock = [0.0]
     provider = _upgrading_archive_provider(monkeypatch, archive, clock)
 
