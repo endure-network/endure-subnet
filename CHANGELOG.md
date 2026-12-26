@@ -7,8 +7,8 @@ Package/API version `0.1.6` keeps protocol key `2046`; miners and validators on
 
 - Miners discard the dendrite's request history after each push, so memory no
   longer grows with every request sent.
-- Market-data reads make one bounded SDK attempt, so a timed-out read frees its
-  worker about one timeout later; archive clients close without error or leaked memory.
+- The SDK gives up on an unanswered market-data request after one timeout instead
+  of repeating it; archive clients close without error or leaked memory.
 
 ## v0.1.5 — treasury routing
 
