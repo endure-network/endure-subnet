@@ -1,14 +1,13 @@
 # Endure Subnet
 
-> **Mainnet release `v0.1.4`, with experimental economics.** See the
-> [release notes and soak decision](docs/releases/v0.1.4.md). Alpha Risk serves on
+> **Mainnet release `v0.1.5`, with experimental economics.** See the
+> [release notes](docs/releases/v0.1.5.md). Alpha Risk serves on
 > mainnet only behind the explicit `--endure.serving_stage mainnet`
 > acknowledgement, on releases promoted to the `:prod` image channel after the
 > owner release decision ([running_on_mainnet.md](docs/running_on_mainnet.md)).
-> Published `v0.1.4` images use protocol key `2045`. The [`v0.1.5` staging soak candidate](docs/releases/v0.1.5.md) uses
-> key `2046` ([contract](endure/protocol/version_contract.py)) for testnet `504`
-> and mainnet SN30.
-> Miners and validators upgrade together within each environment.
+> `v0.1.5` and the [`v0.1.6` staging soak candidate](docs/releases/v0.1.6.md) both use
+> protocol key `2046` ([contract](endure/protocol/version_contract.py)) for testnet
+> `504` and mainnet SN30. Miners and validators upgrade together when the key changes.
 > Activated and retired leases are tracked in the [version registry](docs/protocol_versions.md).
 
 Endure is a Bittensor risk-intelligence subnet: miners submit falsifiable

@@ -1,7 +1,7 @@
 # Running Endure on Testnet
 
-> **Experimental testnet alpha.** The [`v0.1.5` staging soak candidate](releases/v0.1.5.md) uses key `2046`.
-> Upgrade miners and validators together on testnet `504`, starting with legacy voting.
+> **Experimental testnet alpha.** The [`v0.1.6` staging soak candidate](releases/v0.1.6.md) uses key `2046`.
+> Miners and validators on `v0.1.5` upgrade to it in any order on testnet `504`.
 > This is not a mainnet guide. The authoritative source compatibility value is
 > [version_contract.py](../endure/protocol/version_contract.py).
 
@@ -103,7 +103,7 @@ Use the [treasury candidate on key `2046`](specs/2026-11-30-treasury-emission-ro
 After release approval, promote the qualified revision through the normal
 [`develop` to `staging` flow](running_on_staging.md). Use only test accounts.
 Do not manually deploy the worktree. The same artifact can later serve mainnet
-SN30 only after its own [release decision](running_on_mainnet.md#treasury-routing-candidate).
+SN30 only after its own [release decision](running_on_mainnet.md#treasury-routing).
 
 For an isolated local rehearsal, use a runtime with `ChannelCommitmentOf`,
 `ChannelReservePayerOf`, and `Commitments.set_commitment_to`. Add

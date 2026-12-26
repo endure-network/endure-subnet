@@ -2206,6 +2206,48 @@ def test_timed_out_archive_reads_free_their_workers_and_connections() -> None:
             fetcher.close()
 
 
+# SCALE-encoded V14 runtime metadata with one type, ``u8``, and no pallets.
+EMPTY_RUNTIME_METADATA = "0x6d6574610e040000000503000000040000"
+
+
+@pytest.mark.parametrize("read", ["current_block", "finalized_block"])
+def test_a_closed_archive_client_is_released(
+    monkeypatch: pytest.MonkeyPatch, read: str
+) -> None:
+    # Given: the real SDK client on a scripted archive. The SDK's class-wide
+    # method caches hold every client that has read a block's runtime.
+    block_hash = "0x" + "ab" * 32
+    header = {"parentHash": "0x" + "cd" * 32, "number": "0x64"}
+    replies: dict[str, dict[str, object]] = {
+        "system_chain": {"result": "Bittensor"},
+        "chain_getHead": {"result": block_hash},
+        "chain_getFinalizedHead": {"result": block_hash},
+        "chain_getHeader": {"result": header},
+        "state_getRuntimeVersion": {"result": {"specVersion": 1}},
+        "state_call": {"result": "0x00"},
+        "state_getMetadata": {"result": EMPTY_RUNTIME_METADATA},
+    }
+    clients: weakref.WeakSet[SubstrateInterface] = weakref.WeakSet()
+
+    def connect(client: SubstrateInterface, init: bool = False) -> ScriptedSocket:
+        clients.add(client)
+        return ScriptedSocket(replies)
+
+    monkeypatch.setattr(SubstrateInterface, "connect", connect)
+    fetcher = BittensorSubnetInfoFetcher(
+        "mock://archive", min_request_interval_seconds=0.0
+    )
+    assert getattr(fetcher, read)() == 0x64
+    assert len(clients) == 1
+
+    # When: the fetcher closes the client.
+    fetcher.close()
+
+    # Then: nothing keeps it, or the runtime metadata it holds, in memory.
+    gc.collect()
+    assert not clients
+
+
 def test_fetcher_voids_connection_for_transport_errors_mentioning_rate_limits() -> None:
     # Given: a transport-level error whose text happens to mention rate limits.
     connections: list[InBandThrottledSubtensor] = []

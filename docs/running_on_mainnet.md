@@ -1,16 +1,16 @@
 # Running Endure on Mainnet
 
-> **Mainnet serving is opt-in and owner-gated.** `v0.1.4` retains
+> **Mainnet serving is opt-in and owner-gated.** `v0.1.5` retains
 > experimental economic limitations. Alpha Risk serves on mainnet only when
 > the operator passes the explicit `--endure.serving_stage mainnet` acknowledgement on a
 > recognized mainnet endpoint, and only releases promoted to the `:prod`
-> image channel under the [owner release decision](releases/v0.1.4.md)
+> image channel under the [owner release decision](releases/v0.1.5.md)
 > are supported there. Do not run a staging release candidate or a locally built image on mainnet.
 
-Mainnet SN30 runs `v0.1.4` on protocol key `2045`. The [`v0.1.5` candidate](releases/v0.1.5.md)
-uses key `2046` on staging pending qualification and a separate owner release decision.
-Miners and validators upgrade together; the [release notes](releases/v0.1.4.md)
-cover the upgrade.
+Mainnet SN30 runs `v0.1.5` on protocol key `2046`. The [`v0.1.6` candidate](releases/v0.1.6.md)
+keeps that key on staging pending its soak and a separate owner release decision.
+Miners and validators coming from an older key upgrade together, as in the
+[coordinated cutover](#coordinated-cutover).
 Supported development uses Python `>=3.12,<3.13` and Bittensor `>=10.5,<11`.
 Endure's mainnet netuid is `30`; the subnet rates itself under the same rules
 as every other member of the Alpha Risk universe.
@@ -214,13 +214,13 @@ operators:
 - **`/miners`** reports the newest pooled `weight_share` and `pool_size`, taken
   before owner withholding and the burn. The burn applies to the pooled vector.
 
-### Treasury routing candidate
+### Treasury routing
 
 Key `2046` reads the owner's [treasury channel](specs/2026-11-30-treasury-emission-routing.md)
 on SN30 only under the pinned owner hotkey and `--endure.serving_stage mainnet`.
 Deploying it does not route: without a valid active record it votes the legacy
-split. A mainnet deployment still needs a separate release decision after the
-[testnet rehearsal](running_on_testnet.md#treasury-routing-rehearsal) and soak.
+split. Activating it is a separate owner decision after the
+[testnet rehearsal](running_on_testnet.md#treasury-routing-rehearsal).
 Keep the legacy burn commitment intact for older validators and fallback.
 
 1. **Before deploying,** run the no-wallet `preflight` and require

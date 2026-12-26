@@ -1,16 +1,19 @@
 # Changelog
 
-## Unreleased
+## v0.1.6 — market-data and miner memory fixes, testnet soak candidate
+
+Package/API version `0.1.6` keeps protocol key `2046`; miners and validators on
+`v0.1.5` upgrade in any order. See the [release notes](docs/releases/v0.1.6.md).
 
 - Miners discard the dendrite's request history after each push, so memory no
   longer grows with every request sent.
 - Market-data reads make one bounded SDK attempt, so a timed-out read frees its
   worker about one timeout later; archive clients close without error or leaked memory.
 
-## v0.1.5 — treasury routing testnet soak candidate
+## v0.1.5 — treasury routing
 
 Package/API version `0.1.5` uses protocol key `2046`. Miners and validators
-upgrade together on staging. See the [release notes and soak criteria](docs/releases/v0.1.5.md).
+upgrade together. See the [release notes and soak criteria](docs/releases/v0.1.5.md).
 
 - Protocol key `2046` adds owner-authorized treasury routing on testnet `504`
   and mainnet SN30, with legacy voting until the owner activates channel `228`.
