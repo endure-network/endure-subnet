@@ -256,9 +256,13 @@ class Miner(BaseMinerNeuron):
             if not acked:
                 bt.logging.warning("no validator axons to push to")
             return len(acked)
-        responses = await self.dendrite(
-            axons=axons, synapse=synapse, timeout=12, deserialize=False
-        )
+        try:
+            responses = await self.dendrite(
+                axons=axons, synapse=synapse, timeout=12, deserialize=False
+            )
+        finally:
+            # bittensor appends every request to this list and never trims it.
+            self.dendrite.synapse_history.clear()
         for (hotkey, _), response in zip(targets, responses, strict=True):
             if getattr(response, "accepted", False):
                 acked.add(hotkey)
