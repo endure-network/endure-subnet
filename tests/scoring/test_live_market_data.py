@@ -13,7 +13,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from itertools import count
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 import bittensor as bt
 import pytest
@@ -732,6 +732,149 @@ def test_sdk_timestamp_read_raises_an_in_band_throttle(
     with pytest.raises(ArchiveCoolingDown):
         fetcher.timestamp_at_block(5)
     fetcher.close()
+
+
+# SCALE-encoded V14 runtime metadata with one type, ``u8``, and no pallets.
+EMPTY_RUNTIME_METADATA = "0x6d6574610e040000000503000000040000"
+
+
+@dataclass(slots=True)
+class UpgradingArchive:
+    """An archive whose runtime is upgraded each time it fails ``failing_read``.
+
+    It answers that read with the runtime-version error ``failures`` times, and
+    to any client that has not read the current runtime version.
+    """
+
+    failing_read: tuple[str, object]
+    failures: float
+    spec_version: int = 1
+    reads: int = 0
+
+    def connect(self, _url: str, **_kwargs: object) -> UpgradingArchiveSocket:
+        return UpgradingArchiveSocket(self)
+
+    def answer(
+        self, client: UpgradingArchiveSocket, method: str, params: list[object]
+    ) -> dict[str, object]:
+        head = f"0x{self.spec_version:064x}"
+        if (method, params[0] if params else None) == self.failing_read:
+            self.reads += 1
+            if self.failures > 0:
+                self.failures -= 1
+                self.spec_version += 1
+            if client.spec_version != self.spec_version:
+                message = "Client error: Failed to get runtime version"
+                return {"error": {"code": 4003, "message": message}}
+        if method == "state_getRuntimeVersion":
+            client.spec_version = self.spec_version
+        results: dict[str, object] = {
+            "system_chain": "Bittensor",
+            "chain_getHead": head,
+            "chain_getFinalizedHead": head,
+            "chain_getBlockHash": MAINNET_GENESIS_HASH if params == [0] else head,
+            "chain_getHeader": {"parentHash": head, "number": "0x64"},
+            "state_getRuntimeVersion": {"specVersion": self.spec_version},
+            "state_call": "0x00",
+            "state_getMetadata": EMPTY_RUNTIME_METADATA,
+            "state_getStorage": "0x" + (100).to_bytes(8, "little").hex(),
+        }
+        return {"result": results[method]}
+
+
+@dataclass(slots=True)
+class UpgradingArchiveSocket:
+    archive: UpgradingArchive
+    spec_version: int = 0
+    close_code: int | None = None
+    request: dict[str, object] = field(default_factory=dict)
+
+    def send(self, message: str) -> None:
+        self.request = json.loads(message)
+
+    def recv(self, timeout: float | None = None, decode: bool = False) -> bytes:
+        answer = self.archive.answer(
+            self, str(self.request["method"]), list(self.request["params"])
+        )
+        return json.dumps({"id": self.request["id"], **answer}).encode()
+
+    def close(self) -> None:
+        self.close_code = 1000
+
+
+TIMESTAMP_READ = ("state_getStorage", TIMESTAMP_NOW_STORAGE_KEY)
+HEAD_READ = ("chain_getHeader", None)
+
+
+def _upgrading_archive_provider(
+    monkeypatch: pytest.MonkeyPatch, archive: UpgradingArchive, clock: list[float]
+) -> LiveAlphaPriceProvider:
+    monkeypatch.setattr(
+        "async_substrate_interface.sync_substrate.connect", archive.connect
+    )
+
+    def sleep(seconds: Decimal) -> None:
+        clock.append(clock[-1] + float(seconds))
+
+    return LiveAlphaPriceProvider(
+        config=LiveAlphaPriceProviderConfig(endpoint="mock://archive", max_attempts=6),
+        fetcher=BittensorSubnetInfoFetcher(
+            "mock://archive", min_request_interval_seconds=0.0
+        ),
+        sleep=sleep,
+        now_fn=lambda: clock[-1],
+    )
+
+
+@pytest.mark.parametrize("failing_read", [TIMESTAMP_READ, HEAD_READ])
+@pytest.mark.parametrize("failures", [3, float("inf")])
+def test_a_runtime_version_error_is_retried_only_by_the_provider(
+    monkeypatch: pytest.MonkeyPatch, failing_read: tuple[str, object], failures: float
+) -> None:
+    # Given: the real SDK clients, which would repeat this error themselves, on
+    # an archive whose runtime moves on at every failure of one read.
+    archive = UpgradingArchive(failing_read, failures)
+    clock = [0.0]
+    provider = _upgrading_archive_provider(monkeypatch, archive, clock)
+
+    # When: that read is made through the archive or the reserve client.
+    def read() -> int:
+        if failing_read == TIMESTAMP_READ:
+            return provider._timestamp_at_block(42)
+        return provider._current_block()
+
+    if failures == 3:
+        assert read() == 100
+    else:
+        with pytest.raises(ConnectionError, match="Failed to get runtime version"):
+            read()
+
+    # Then: every request was one attempt of the provider's own ladder, paced by
+    # its backoff, and the attempt after the last failure read the new runtime.
+    assert archive.reads == (4 if failures == 3 else 6)
+    assert len(clock) == archive.reads
+    provider._fetcher.close()
+
+
+@pytest.mark.parametrize(
+    "failing_read", [TIMESTAMP_READ, ("state_getRuntimeVersion", ANY)]
+)
+def test_archive_probe_stays_unverified_on_runtime_version_errors(
+    monkeypatch: pytest.MonkeyPatch, failing_read: tuple[str, object]
+) -> None:
+    # Given: an archive that always fails its timestamp reads, or the runtime
+    # reads a client makes while it connects, with the runtime-version error.
+    archive = UpgradingArchive(failing_read, float("inf"))
+    clock = [0.0]
+    provider = _upgrading_archive_provider(monkeypatch, archive, clock)
+
+    # When / Then: the check retries it to the deadline and ends unverified,
+    # never refused, with one request per attempt.
+    with pytest.raises(ArchiveReadinessUnverified):
+        provider.validate_archive(netuid=30)
+    assert clock[-1] >= 120.0
+    assert archive.reads == len(clock) - 1
+    provider._fetcher.close()
 
 
 def test_live_provider_uses_first_block_at_or_after_reveal_close() -> None:

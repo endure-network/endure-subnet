@@ -27,6 +27,7 @@ from async_substrate_interface.errors import (
     SubstrateRequestException,
 )
 from async_substrate_interface.sync_substrate import SubstrateInterface
+from async_substrate_interface.types import RequestResults
 from bittensor.core.settings import TYPE_REGISTRY
 
 from endure.live.sleeping import sleep_decimal
@@ -71,9 +72,13 @@ LIVE_MARKET_DATA_TIMEOUT_WORKERS: Final = 1
 LIVE_MARKET_DATA_MAX_ABANDONED_WORKERS: Final = 3
 # The SDK retries a request itself, five times with 60 s waits, on a new
 # connection per retry that it never closes. Each archive client makes one SDK
-# attempt bounded by the request timeout, so a call abandoned on timeout ends
-# about one timeout later and frees its worker; retries happen in this module.
+# attempt per request, bounded by the request timeout; retries happen in this
+# module. A call abandoned on timeout ends, and frees its worker, at its first
+# unanswered request. While the archive still answers, the call runs to its end,
+# with up to one timeout for each request it has left.
 LIVE_MARKET_DATA_SDK_MAX_RETRIES: Final = 1
+# The SDK also repeats a request that gets this RPC error, with no limit or pause.
+_SDK_REPEATED_RPC_ERROR: Final = "Failed to get runtime version"
 LIVE_MARKET_DATA_RATE_LIMIT_COOLDOWN_SECONDS: Final = 60.0
 # A read that meets the cooldown waits in slices this long, so the caller's
 # deadline is still checked while it waits.
@@ -292,11 +297,15 @@ class _ReserveReader:
 
 
 class _ClosingSubstrateInterface(SubstrateInterface):
-    """SDK client that closes its connection when its first reads fail.
+    """SDK client that leaves retries to this module and closes when it fails.
 
     The SDK connects in its constructor and then reads the chain and runtime.
     If those reads fail, the constructor raises and no caller can close the
     connection; it would stay open until Python's cycle collector runs.
+
+    A runtime-version error is raised before the SDK sees it and repeats the
+    request itself. The failed read then drops this client, so the next attempt
+    reads the current runtime with a new one.
     """
 
     def initialize(self) -> None:
@@ -305,6 +314,20 @@ class _ClosingSubstrateInterface(SubstrateInterface):
         except BaseException:
             self.close()
             raise
+
+    def _make_rpc_request(
+        self, payloads: list[dict], *args, **kwargs
+    ) -> RequestResults:
+        # A private SDK hook, the same in 2.0.4 through 2.2.1. If it moves, the
+        # request-count tests in tests/scoring/test_live_market_data.py fail.
+        results = super()._make_rpc_request(payloads, *args, **kwargs)
+        for responses in results.values():
+            for response in responses:
+                if isinstance(response, dict) and "error" in response:
+                    message = response["error"]["message"]
+                    if _SDK_REPEATED_RPC_ERROR in message:
+                        raise SubstrateRequestException(message)
+        return results
 
 
 def _archive_substrate(
@@ -552,7 +575,7 @@ class BittensorSubnetInfoFetcher:
             # waiting, but cap still-live abandoned workers before admitting more
             # work so a permanently hung archive cannot grow threads unboundedly.
             # The SDK attempt bound (LIVE_MARKET_DATA_SDK_MAX_RETRIES) ends an
-            # abandoned call about one timeout later, which frees its slot.
+            # abandoned call, freeing its slot, at its first unanswered request.
             future.cancel()
             old_executor = self._executor
             if close_result_on_timeout:
