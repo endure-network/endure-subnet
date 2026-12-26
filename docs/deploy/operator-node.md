@@ -1,7 +1,7 @@
 # Run a validator or miner from published images
 
 Mainnet SN30 operators run [`v0.1.5`](../releases/v0.1.5.md) (key `2046`).
-[`v0.1.6`](../releases/v0.1.6.md) (same key) is a testnet soak candidate.
+Validators on it reject miners still on `v0.1.4` (key `2045`).
 
 Validators and miners are independent roles. Run only the image for your role;
 a miner discovers validators through the subnet metagraph and does not need a
@@ -90,8 +90,8 @@ Bittensor; the read API is bound to localhost in this example. See
 Use your registered miner hotkey. The named volume retains commit/reveal state
 so the miner can reveal an outstanding commitment after a restart.
 The reference miner reads only the current chain head, so any mainnet node
-works; a custom miner that reads historical chain state needs a keyed archive
-endpoint instead.
+works; a custom miner that reads historical chain state needs an archive that
+holds that history, keyed for sustained reads.
 
 ```bash
 MARKET_DATA_ENDPOINT=wss://lite.chain.opentensor.ai:443

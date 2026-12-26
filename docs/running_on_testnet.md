@@ -1,7 +1,7 @@
 # Running Endure on Testnet
 
-> **Experimental testnet alpha.** The [`v0.1.6` staging soak candidate](releases/v0.1.6.md) uses key `2046`.
-> Miners and validators on `v0.1.5` upgrade to it in any order on testnet `504`.
+> **Experimental testnet alpha.** Testnet `504` runs [`v0.1.5`](releases/v0.1.5.md) on key `2046`.
+> Validators reject miners on an older key.
 > This is not a mainnet guide. The authoritative source compatibility value is
 > [version_contract.py](../endure/protocol/version_contract.py).
 

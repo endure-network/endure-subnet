@@ -5,9 +5,9 @@
 > mainnet only behind the explicit `--endure.serving_stage mainnet`
 > acknowledgement, on releases promoted to the `:prod` image channel after the
 > owner release decision ([running_on_mainnet.md](docs/running_on_mainnet.md)).
-> `v0.1.5` and the [`v0.1.6` staging soak candidate](docs/releases/v0.1.6.md) both use
-> protocol key `2046` ([contract](endure/protocol/version_contract.py)) for testnet
-> `504` and mainnet SN30. Miners and validators upgrade together when the key changes.
+> `v0.1.5` uses protocol key `2046` ([contract](endure/protocol/version_contract.py))
+> on testnet `504` and mainnet SN30. Validators reject miners on an older key,
+> `v0.1.4` (`2045`) included. Miners and validators upgrade together when the key changes.
 > Activated and retired leases are tracked in the [version registry](docs/protocol_versions.md).
 
 Endure is a Bittensor risk-intelligence subnet: miners submit falsifiable

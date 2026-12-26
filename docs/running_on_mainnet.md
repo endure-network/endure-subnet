@@ -6,11 +6,11 @@
 > recognized mainnet endpoint, and only releases promoted to the `:prod`
 > image channel under the [owner release decision](releases/v0.1.5.md)
 > are supported there. Do not run a staging release candidate or a locally built image on mainnet.
+> The [testnet soak gate](running_on_staging.md#testnet-soak-gate) records one scoped exception, for miners.
 
-Mainnet SN30 runs `v0.1.5` on protocol key `2046`. The [`v0.1.6` candidate](releases/v0.1.6.md)
-keeps that key on staging pending its soak and a separate owner release decision.
-Miners and validators coming from an older key upgrade together, as in the
-[coordinated cutover](#coordinated-cutover).
+Mainnet SN30 runs [`v0.1.5`](releases/v0.1.5.md) on protocol key `2046`.
+Miners still on `v0.1.4` (key `2045`) are rejected until they upgrade: pull the
+[`:prod` image](#deploy-the-prod-images) and recreate the container.
 Supported development uses Python `>=3.12,<3.13` and Bittensor `>=10.5,<11`.
 Endure's mainnet netuid is `30`; the subnet rates itself under the same rules
 as every other member of the Alpha Risk universe.

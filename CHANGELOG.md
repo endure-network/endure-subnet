@@ -1,14 +1,13 @@
 # Changelog
 
-## v0.1.6 — market-data and miner memory fixes, testnet soak candidate
-
-Package/API version `0.1.6` keeps protocol key `2046`; miners and validators on
-`v0.1.5` upgrade in any order. See the [release notes](docs/releases/v0.1.6.md).
+## Unreleased
 
 - Miners discard the dendrite's request history after each push, so memory no
   longer grows with every request sent.
 - The SDK gives up on an unanswered market-data request after one timeout instead
   of repeating it; archive clients close without error or leaked memory.
+- An archive's `Failed to get runtime version` answer goes through Endure's own
+  paced, bounded retries; the SDK repeated it with no limit.
 
 ## v0.1.5 — treasury routing
 

@@ -2378,10 +2378,6 @@ def test_timed_out_archive_reads_free_their_workers_and_connections() -> None:
             fetcher.close()
 
 
-# SCALE-encoded V14 runtime metadata with one type, ``u8``, and no pallets.
-EMPTY_RUNTIME_METADATA = "0x6d6574610e040000000503000000040000"
-
-
 @pytest.mark.parametrize("read", ["current_block", "finalized_block"])
 def test_a_closed_archive_client_is_released(
     monkeypatch: pytest.MonkeyPatch, read: str
