@@ -8,6 +8,8 @@
   of repeating it; archive clients close without error or leaked memory.
 - An archive's `Failed to get runtime version` answer goes through Endure's own
   paced, bounded retries; the SDK repeated it with no limit.
+- When an archive returns no hash for an older block, its pool read is retried as
+  an outage; it used to record the current reserves as that block's price.
 - A second soak-miner compose file runs miners 2 to 5 beside a validator from a
   published image, with resource limits and a start gate.
 

@@ -744,7 +744,8 @@ class UpgradingArchive:
 
     It answers that read with the runtime-version error ``failures`` times, and
     to any client that has not read the current runtime version. With
-    ``history_only`` it fails that read only for blocks before its head.
+    ``history_only`` it fails that read only for blocks before its head. It
+    answers the next ``empty_hashes`` block hash lookups with nothing.
     """
 
     failing_read: tuple[str, object]
@@ -753,6 +754,8 @@ class UpgradingArchive:
     code: int = 4003
     history_only: bool = False
     block_spacing_ms: int = 0
+    empty_hashes: float = 0
+    requests: list[str] = field(default_factory=list)
     spec_version: int = 1
     reads: int = 0
 
@@ -762,6 +765,8 @@ class UpgradingArchive:
     def answer(
         self, client: UpgradingArchiveSocket, method: str, params: list[object]
     ) -> dict[str, object]:
+        self.requests.append(method)
+
         def hash_of(block: int) -> str:
             return f"0x{block:032x}{self.spec_version:032x}"
 
@@ -771,6 +776,9 @@ class UpgradingArchive:
         block = int(named[2:34], 16) if len(named) == len(head) else 100
         if method == "chain_getBlockHash":
             block = int(named)
+            if block and self.empty_hashes > 0:
+                self.empty_hashes -= 1
+                return {"result": None}
             return {"result": hash_of(block) if block else MAINNET_GENESIS_HASH}
         if (method, params[0] if params else None) == self.failing_read and (
             block != 100 or not self.history_only
@@ -998,6 +1006,77 @@ def test_archive_probe_refuses_only_history_a_runtime_version_error_calls_discar
         result = provider._snapshot_at(netuid=30, block=70, current_block=100)
         assert result.snapshot is None
         assert not result.connection_available
+    provider._fetcher.close()
+
+
+def test_archive_probe_never_reads_the_head_for_a_pool_block_without_a_hash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given: once the reserve client is connected, the archive has no hash for
+    # the historical block, its head moves on, and runtime reads there fail with
+    # the runtime-version error, naming discarded state.
+    archive = UpgradingArchive(
+        ("", None), float("inf"), cause=STATE_DISCARDED, block_spacing_ms=DAY_MS
+    )
+    clock = [0.0]
+    provider = _upgrading_archive_provider(monkeypatch, archive, clock)
+    make_reserve_client = provider._fetcher._make_subtensor
+    pool_reads: list[list[str]] = []
+
+    def connect() -> object:
+        archive.failing_read, archive.requests = ("", None), []
+        client = make_reserve_client()
+        archive.failing_read, archive.requests = RUNTIME_READ, []
+        archive.empty_hashes = float("inf")
+        archive.spec_version += 1
+        pool_reads.append(archive.requests)
+        return client
+
+    provider._fetcher._make_subtensor = connect
+
+    # When / Then: the check ends unverified, and every pool read asked a fresh
+    # client for the hash and sent nothing else.
+    with pytest.raises(ArchiveReadinessUnverified):
+        provider.validate_archive(netuid=30)
+    assert clock[-1] >= 120.0
+    assert len(pool_reads) == len(clock) - 1
+    assert all(requests == ["chain_getBlockHash"] for requests in pool_reads)
+    provider._fetcher.close()
+
+
+@pytest.mark.parametrize("empty_hashes", [1, float("inf")])
+def test_a_pool_block_without_a_hash_never_takes_the_heads_reserves(
+    monkeypatch: pytest.MonkeyPatch, empty_hashes: float
+) -> None:
+    # Given: the real SDK clients on an archive that has no hash for an older
+    # block, once or always, and whose pool reserves equal the block number.
+    archive = UpgradingArchive(("", None), 0, empty_hashes=empty_hashes)
+    clock = [0.0]
+    provider = _upgrading_archive_provider(monkeypatch, archive, clock)
+
+    def runtime_call(
+        _client: object, _api: str, _method: str, _params: list[int], at: str | None
+    ) -> dict[str, int]:
+        block = 100 if at is None else int(at[2:34], 16)
+        return {"tao_in": block, "alpha_in": 1_000}
+
+    monkeypatch.setattr(SubstrateInterface, "runtime_call", runtime_call)
+
+    # When: scoring reads that block's pool.
+    result = provider._snapshot_at(netuid=30, block=70, current_block=100)
+
+    # Then: a retry that gets the hash reads that block's own reserves; without
+    # one the read is an outage and nothing is recorded.
+    lookups = archive.requests.count("chain_getBlockHash") - 1  # less the genesis
+    if empty_hashes == 1:
+        assert result.snapshot is not None
+        assert result.snapshot.tao_reserve_rao == 70
+        assert lookups == 2
+    else:
+        assert result.snapshot is None
+        assert not result.connection_available
+        assert provider._snapshots == {}
+        assert lookups == 6
     provider._fetcher.close()
 
 

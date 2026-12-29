@@ -295,7 +295,15 @@ class _ReserveReader:
         self._substrate = substrate
 
     def subnet(self, netuid: int, block: int | None = None) -> PoolReserves | None:
-        block_hash = None if block is None else self._substrate.get_block_hash(block)
+        block_hash = None
+        if block is not None:
+            block_hash = self._substrate.get_block_hash(block)
+            if not block_hash:
+                # Without a hash the SDK would read the head's reserves. An
+                # existing block always has one, so this is a failed read.
+                raise SubstrateRequestException(
+                    f"archive returned no hash for block={block}"
+                )
         decoded = self._substrate.runtime_call(
             "SubnetInfoRuntimeApi", "get_dynamic_info", [netuid], block_hash
         )
