@@ -196,4 +196,4 @@ legacy split without a restart. The rehearsal flag cannot enable routing on
 either public network.
 
 See the [testnet rehearsal](../running_on_testnet.md#treasury-routing-rehearsal)
-and the [custody and rollout notes](../running_on_mainnet.md#treasury-routing-candidate).
+and the [custody and rollout notes](../running_on_mainnet.md#treasury-routing).
