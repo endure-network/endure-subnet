@@ -4,6 +4,12 @@ import yaml
 
 MINER_SERVICES = tuple(f"miner-{index}" for index in range(1, 6))
 MINER_PORTS = tuple(range(8092, 8097))
+SHARED_HOST_MINER_PORTS = {
+    "miner-2": 8095,
+    "miner-3": 8096,
+    "miner-4": 8097,
+    "miner-5": 8098,
+}
 
 
 def test_default_compose_selects_alpha_risk_for_every_service() -> None:
@@ -55,6 +61,7 @@ def test_every_runtime_compose_allows_bounded_graceful_shutdown() -> None:
         root / "deploy/operator-node/docker-compose.yaml",
         root / "deploy/soak/docker-compose.yaml",
         root / "deploy/soak-miners/docker-compose.yaml",
+        root / "deploy/soak-miners/docker-compose.shared-host.yaml",
     )
 
     for compose_file in compose_files:
@@ -72,14 +79,16 @@ def test_every_runtime_compose_allows_bounded_graceful_shutdown() -> None:
 
 def test_every_miner_compose_service_has_axon_healthcheck() -> None:
     root = Path(__file__).resolve().parents[1]
-    compose_files = (
-        root / "docker-compose.yml",
-        root / "deploy/soak-miners/docker-compose.yaml",
-    )
+    miner_ports = dict(zip(MINER_SERVICES, MINER_PORTS, strict=True))
+    compose_files = {
+        "docker-compose.yml": miner_ports,
+        "deploy/soak-miners/docker-compose.yaml": miner_ports,
+        "deploy/soak-miners/docker-compose.shared-host.yaml": SHARED_HOST_MINER_PORTS,
+    }
 
-    for compose_file in compose_files:
-        services = yaml.safe_load(compose_file.read_text())["services"]
-        for service_name, port in zip(MINER_SERVICES, MINER_PORTS, strict=True):
+    for compose_file, ports in compose_files.items():
+        services = yaml.safe_load((root / compose_file).read_text())["services"]
+        for service_name, port in ports.items():
             service = services[service_name]
             assert service["environment"]["MINER_AXON_PORT"] == str(port)
             healthcheck = service["healthcheck"]

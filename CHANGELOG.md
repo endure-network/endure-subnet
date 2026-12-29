@@ -8,6 +8,8 @@
   of repeating it; archive clients close without error or leaked memory.
 - An archive's `Failed to get runtime version` answer goes through Endure's own
   paced, bounded retries; the SDK repeated it with no limit.
+- A second soak-miner compose file runs miners 2 to 5 beside a validator from a
+  published image, with resource limits and a start gate.
 
 ## v0.1.5 — treasury routing
 
