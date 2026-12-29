@@ -73,6 +73,12 @@ of about 24 hours with a restart and one full round as checkpoints, and the
 [v0.1.3 release notes](releases/v0.1.3.md) record its criteria, and the GitHub
 release records the outcomes.
 
+On 2026-12-26 the owner allowed miners, not validators, to run one untagged
+staging build on mainnet: the one that adds the archive and memory fixes (pull
+requests 107, 109 and 112) to `v0.1.5`, on the same key `2046`. The exception
+covers only that exact commit, by digest, after the default seven unchanged days
+on testnet. Validators stay on `:prod`, and no other staging build is covered.
+
 The default soak gate is the promotion evidence the mainnet decision consumes.
 It passes when the deployed staging environment shows, over seven consecutive
 days with an unchanged deployed revision:
