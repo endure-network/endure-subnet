@@ -151,22 +151,27 @@ def _is_archive_request_rate_limited(error: BaseException) -> bool:
 # A pruned node reports discarded historical state through the RPC error, not
 # a LookupError. Only the startup probe reads it as missing history; scoring
 # keeps treating it as an archive outage that defers the target.
-_MISSING_HISTORY_MARKERS: Final = ("UnknownBlock", "State already discarded")
+_STATE_DISCARDED: Final = "State already discarded"
+_MISSING_HISTORY_MARKERS: Final = ("UnknownBlock", _STATE_DISCARDED)
 
 
 class ArchiveRuntimeUnavailable(SubstrateRequestException):
     """The archive could not read its runtime version for a request.
 
-    Always transient, whatever cause its message names: never missing history,
-    and the client is replaced even if the archive throttled it as well.
+    Holds the whole answer, so a throttle's error code still arms the cooldown;
+    the client is replaced even then. It is transient unless ``read_history`` is
+    set, by a read of a block before the finalized head, and the answer says
+    that state is discarded.
     """
+
+    read_history: bool = False
 
 
 def _is_missing_history(error: BaseException) -> bool:
     # The SDK's retry substrate raises StateDiscardedError; a raw substrate
     # surfaces the node's "UnknownBlock: State already discarded" RPC error.
     if isinstance(error, ArchiveRuntimeUnavailable):
-        return False
+        return error.read_history and _STATE_DISCARDED in str(error)
     if isinstance(error, LookupError | StateDiscardedError):
         return True
     return isinstance(error, SubstrateRequestException) and any(
@@ -335,9 +340,8 @@ class _ClosingSubstrateInterface(SubstrateInterface):
         for responses in results.values():
             for response in responses:
                 if isinstance(response, dict) and "error" in response:
-                    message = response["error"]["message"]
-                    if _SDK_REPEATED_RPC_ERROR in message:
-                        raise ArchiveRuntimeUnavailable(message)
+                    if _SDK_REPEATED_RPC_ERROR in response["error"]["message"]:
+                        raise ArchiveRuntimeUnavailable(response)
         return results
 
 
@@ -401,6 +405,8 @@ class BittensorSubnetInfoFetcher:
         self._pace_sleep = pace_sleep
         self._last_request_at: float | None = None
         self._cooldown_until = 0.0
+        # The last one read; until then no block is known to be before it.
+        self._finalized_head = 0
         self._make_subtensor: Callable[[], SubtensorLike]
         if subtensor is not None:
             self._make_subtensor = lambda: subtensor
@@ -455,7 +461,7 @@ class BittensorSubnetInfoFetcher:
             result = self._call_archive_operation(lambda: subtensor.subnet(netuid))
         else:
             result = self._call_archive_operation(
-                lambda: subtensor.subnet(netuid, block=block)
+                lambda: subtensor.subnet(netuid, block=block), block=block
             )
         return require_archive_value(
             result, f"returned no subnet info for netuid={netuid}"
@@ -472,7 +478,8 @@ class BittensorSubnetInfoFetcher:
             finalized_head = substrate.get_chain_finalised_head()
             return substrate.get_block_number(finalized_head)
 
-        return int(self._call_archive_operation(operation))
+        self._finalized_head = int(self._call_archive_operation(operation))
+        return self._finalized_head
 
     def timestamp_at_block(self, block: int) -> int:
         substrate = self._active_substrate()
@@ -490,7 +497,7 @@ class BittensorSubnetInfoFetcher:
             )
             return _decode_timestamp(response.get("result"), block=block)
 
-        return int(self._call_archive_operation(operation))
+        return int(self._call_archive_operation(operation, block=block))
 
     def block_hash(self, block: int) -> str | None:
         substrate = self._active_substrate()
@@ -541,16 +548,21 @@ class BittensorSubnetInfoFetcher:
             self._substrate = substrate
         return substrate
 
-    def _call_archive_operation[T](self, operation: Callable[[], T]) -> T:
+    def _call_archive_operation[T](
+        self, operation: Callable[[], T], *, block: int | None = None
+    ) -> T:
+        """Run one read on the worker; ``block`` is the one whose state it reads."""
         self._pace_request()
         try:
             return self._call_with_timeout(operation)
         except Exception as error:  # noqa: BLE001 — SDK failures must void snapshots
             # The cached SDK connection may be poisoned after any operation error.
             # A throttled source additionally waits out the cooldown.
-            if isinstance(
-                error, ArchiveRuntimeUnavailable
-            ) or not _is_archive_request_rate_limited(error):
+            keep_clients = _is_archive_request_rate_limited(error)
+            if isinstance(error, ArchiveRuntimeUnavailable):
+                error.read_history = block is not None and block < self._finalized_head
+                keep_clients = False
+            if not keep_clients:
                 self._executor.submit(
                     _close_archive_clients, self._subtensor, self._substrate
                 )

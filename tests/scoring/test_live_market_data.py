@@ -743,12 +743,16 @@ class UpgradingArchive:
     """An archive whose runtime is upgraded each time it fails ``failing_read``.
 
     It answers that read with the runtime-version error ``failures`` times, and
-    to any client that has not read the current runtime version.
+    to any client that has not read the current runtime version. With
+    ``history_only`` it fails that read only for blocks before its head.
     """
 
     failing_read: tuple[str, object]
     failures: float
     cause: str = ""
+    code: int = 4003
+    history_only: bool = False
+    block_spacing_ms: int = 0
     spec_version: int = 1
     reads: int = 0
 
@@ -758,27 +762,38 @@ class UpgradingArchive:
     def answer(
         self, client: UpgradingArchiveSocket, method: str, params: list[object]
     ) -> dict[str, object]:
-        head = f"0x{self.spec_version:064x}"
-        if (method, params[0] if params else None) == self.failing_read:
+        def hash_of(block: int) -> str:
+            return f"0x{block:032x}{self.spec_version:032x}"
+
+        head = hash_of(100)
+        # The block a request names is in its last parameter.
+        named = str(params[-1]) if params else ""
+        block = int(named[2:34], 16) if len(named) == len(head) else 100
+        if method == "chain_getBlockHash":
+            block = int(named)
+            return {"result": hash_of(block) if block else MAINNET_GENESIS_HASH}
+        if (method, params[0] if params else None) == self.failing_read and (
+            block != 100 or not self.history_only
+        ):
             self.reads += 1
             if self.failures > 0:
                 self.failures -= 1
                 self.spec_version += 1
             if client.spec_version != self.spec_version:
                 message = f"Client error: Failed to get runtime version{self.cause}"
-                return {"error": {"code": 4003, "message": message}}
+                return {"error": {"code": self.code, "message": message}}
         if method == "state_getRuntimeVersion":
             client.spec_version = self.spec_version
         results: dict[str, object] = {
             "system_chain": "Bittensor",
             "chain_getHead": head,
             "chain_getFinalizedHead": head,
-            "chain_getBlockHash": MAINNET_GENESIS_HASH if params == [0] else head,
-            "chain_getHeader": {"parentHash": head, "number": "0x64"},
+            "chain_getHeader": {"parentHash": hash_of(block), "number": hex(block)},
             "state_getRuntimeVersion": {"specVersion": self.spec_version},
             "state_call": "0x00",
             "state_getMetadata": EMPTY_RUNTIME_METADATA,
-            "state_getStorage": "0x" + (100).to_bytes(8, "little").hex(),
+            "state_getStorage": "0x"
+            + (100 + block * self.block_spacing_ms).to_bytes(8, "little").hex(),
         }
         return {"result": results[method]}
 
@@ -805,6 +820,10 @@ class UpgradingArchiveSocket:
 
 TIMESTAMP_READ = ("state_getStorage", TIMESTAMP_NOW_STORAGE_KEY)
 HEAD_READ = ("chain_getHeader", None)
+RUNTIME_READ = ("state_getRuntimeVersion", ANY)
+FINALIZED_HEAD_READ = ("chain_getFinalizedHead", None)
+STATE_DISCARDED = ": UnknownBlock: State already discarded"
+DAY_MS = 86_400_000
 
 
 def _upgrading_archive_provider(
@@ -860,13 +879,19 @@ def test_a_runtime_version_error_is_retried_only_by_the_provider(
 
 
 @pytest.mark.parametrize("failing_read", [TIMESTAMP_READ, HEAD_READ])
+@pytest.mark.parametrize(
+    ("code", "cause"),
+    [(4003, ": Historical work rate limit exceeded"), (-32029, "")],
+)
 def test_a_throttled_runtime_version_error_still_replaces_the_client(
-    monkeypatch: pytest.MonkeyPatch, failing_read: tuple[str, object]
+    monkeypatch: pytest.MonkeyPatch,
+    failing_read: tuple[str, object],
+    code: int,
+    cause: str,
 ) -> None:
-    # Given: an archive that names throttling as the cause of its three errors.
-    archive = UpgradingArchive(
-        failing_read, 3, cause=": Historical work rate limit exceeded"
-    )
+    # Given: an archive that names throttling as the cause of its three errors,
+    # in their text or only in their code.
+    archive = UpgradingArchive(failing_read, 3, cause=cause, code=code)
     clock = [0.0]
     provider = _upgrading_archive_provider(monkeypatch, archive, clock)
 
@@ -883,16 +908,16 @@ def test_a_throttled_runtime_version_error_still_replaces_the_client(
     provider._fetcher.close()
 
 
-@pytest.mark.parametrize("cause", ["", ": UnknownBlock: State already discarded"])
+@pytest.mark.parametrize("cause", ["", ": UnknownBlock", STATE_DISCARDED])
 @pytest.mark.parametrize(
-    "failing_read", [TIMESTAMP_READ, ("state_getRuntimeVersion", ANY)]
+    "failing_read", [TIMESTAMP_READ, RUNTIME_READ, FINALIZED_HEAD_READ]
 )
 def test_archive_probe_stays_unverified_on_runtime_version_errors(
     monkeypatch: pytest.MonkeyPatch, failing_read: tuple[str, object], cause: str
 ) -> None:
-    # Given: an archive that always fails its timestamp reads, or the runtime
-    # reads a client makes while it connects, with the runtime-version error,
-    # even one whose cause reads like a pruned node's.
+    # Given: an archive that always fails the finalized head, its timestamp, or
+    # the runtime reads a client makes while it connects, with the
+    # runtime-version error, even one whose cause reads like a pruned node's.
     archive = UpgradingArchive(failing_read, float("inf"), cause=cause)
     clock = [0.0]
     provider = _upgrading_archive_provider(monkeypatch, archive, clock)
@@ -903,6 +928,76 @@ def test_archive_probe_stays_unverified_on_runtime_version_errors(
         provider.validate_archive(netuid=30)
     assert clock[-1] >= 120.0
     assert archive.reads == len(clock) - 1
+    provider._fetcher.close()
+
+
+def test_archive_probe_stays_unverified_when_the_reserve_client_cannot_connect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given: an archive that starts to fail runtime reads, naming discarded
+    # state, as the reserve client connects to read a historical pool.
+    archive = UpgradingArchive(
+        ("", None), float("inf"), cause=STATE_DISCARDED, block_spacing_ms=DAY_MS
+    )
+    clock = [0.0]
+    provider = _upgrading_archive_provider(monkeypatch, archive, clock)
+    make_reserve_client = provider._fetcher._make_subtensor
+
+    def connect() -> object:
+        archive.failing_read = RUNTIME_READ
+        return make_reserve_client()
+
+    provider._fetcher._make_subtensor = connect
+
+    # When / Then: connecting reads the head, so the check ends unverified.
+    with pytest.raises(ArchiveReadinessUnverified):
+        provider.validate_archive(netuid=30)
+    assert clock[-1] >= 120.0
+    assert archive.reads == len(clock) - 1
+    provider._fetcher.close()
+
+
+@pytest.mark.parametrize("failing_read", [TIMESTAMP_READ, RUNTIME_READ])
+@pytest.mark.parametrize(
+    ("cause", "refused"),
+    [(STATE_DISCARDED, True), (": UnknownBlock", False), ("", False)],
+)
+def test_archive_probe_refuses_only_history_a_runtime_version_error_calls_discarded(
+    monkeypatch: pytest.MonkeyPatch,
+    failing_read: tuple[str, object],
+    cause: str,
+    refused: bool,
+) -> None:
+    # Given: an archive whose head is healthy and which answers timestamp or
+    # runtime reads of older blocks with the runtime-version error.
+    archive = UpgradingArchive(
+        failing_read,
+        float("inf"),
+        cause=cause,
+        history_only=True,
+        block_spacing_ms=DAY_MS,
+    )
+    clock = [0.0]
+    provider = _upgrading_archive_provider(monkeypatch, archive, clock)
+
+    # When / Then: discarded history is refused as promptly as a pruned node's
+    # own error; any other cause leaves the archive unverified.
+    with pytest.raises(
+        AlphaMarketDataUnavailable if refused else ArchiveReadinessUnverified
+    ):
+        provider.validate_archive(netuid=30)
+    assert (archive.reads == 6) is refused
+    assert (clock[-1] < 10.0) is refused
+    assert (clock[-1] >= 120.0) is not refused
+
+    # And: outside the check, the same reads are an outage, never a gap.
+    if failing_read == TIMESTAMP_READ:
+        with pytest.raises(ConnectionError, match="Failed to get runtime version"):
+            provider._timestamp_at_block(70)
+    else:
+        result = provider._snapshot_at(netuid=30, block=70, current_block=100)
+        assert result.snapshot is None
+        assert not result.connection_available
     provider._fetcher.close()
 
 
